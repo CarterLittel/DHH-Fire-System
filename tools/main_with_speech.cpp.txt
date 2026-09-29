@@ -1,0 +1,124 @@
+#include <Arduino.h>
+#include "fire_sample.h"
+
+#define LED_PIN 7
+#define POT_PIN 6 // ADC1_CH5
+#define BUTTON_PIN 5 // button to GND, uses internal pull-up
+#define LED2_PIN 4   // follows the latched button state
+#define BUZZER_PIN 3 // passive buzzer module I/O pin: pitch tone and "fire" sample
+
+// The buzzer pin is switched between two LEDC channels on separate timers:
+// TONE for the pot-controlled pitch, SPEECH for the fixed-carrier PWM audio (the
+// S3 has no DAC). While "fire" plays, the pin carries the sample instead.
+#define TONE_LEDC_CH   0
+#define SPEECH_LEDC_CH 2
+#define SPEECH_PWM_HZ  78125 // 80 MHz / 2^10, well above hearing at 8-bit depth
+#define SPEECH_PWM_BITS 8
+
+#define PITCH_MIN_HZ  100.0f // slow blink (pot at 3.3V)
+#define PITCH_MAX_HZ 1000.0f // fast blink (pot at 0V)
+
+#define DEBOUNCE_MS 30
+
+#define BLINK_MIN_MS   50   // pot fully one way
+#define BLINK_MAX_MS 1000   // pot fully the other way
+#define POT_SMOOTHING 0.1f  // one-pole filter, lower = smoother
+
+float smoothedPot = 0.0f;
+bool ledOn = false;
+unsigned long lastToggle = 0;
+
+int currentPitchHz = 0;            // 0 = buzzer silent
+
+hw_timer_t *sampleTimer = nullptr;
+volatile bool firePlaying = false;
+volatile bool speechHot = false;   // PWM is off-zero and needs returning to 0
+volatile uint32_t firePos = 0;
+bool speechRouted = false;         // buzzer pin currently carries the sample
+
+bool latched = false;              // toggled on each button press
+bool lastButtonReading = HIGH;     // raw reading from the previous loop
+bool stableButtonState = HIGH;     // debounced state
+unsigned long lastButtonChange = 0;
+
+// Runs at FIRE_SAMPLE_RATE: outputs the next sample as a PWM duty cycle.
+void IRAM_ATTR onSampleTimer() {
+  if (firePlaying) {
+    ledcWrite(SPEECH_LEDC_CH, fireSample[firePos]);
+    speechHot = true;
+    if (++firePos >= FIRE_SAMPLE_LEN) firePlaying = false;
+  } else if (speechHot) {
+    ledcWrite(SPEECH_LEDC_CH, 0); // idle low so the buzzer draws no DC
+    speechHot = false;
+  }
+}
+
+void setup() {
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(LED2_PIN, OUTPUT);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  ledcSetup(TONE_LEDC_CH, 1000, 10); // frequency is set later by ledcWriteTone()
+  ledcAttachPin(BUZZER_PIN, TONE_LEDC_CH);
+  ledcWrite(TONE_LEDC_CH, 0);
+  ledcSetup(SPEECH_LEDC_CH, SPEECH_PWM_HZ, SPEECH_PWM_BITS);
+  ledcWrite(SPEECH_LEDC_CH, 0);
+  sampleTimer = timerBegin(0, 80, true); // 80 MHz / 80 = 1 MHz tick
+  timerAttachInterrupt(sampleTimer, &onSampleTimer, true);
+  timerAlarmWrite(sampleTimer, 1000000 / FIRE_SAMPLE_RATE, true);
+  timerAlarmEnable(sampleTimer);
+  analogReadResolution(12);
+  smoothedPot = analogRead(POT_PIN) / 4095.0f;
+}
+
+void loop() {
+  // Pressed pulls the pin to GND (LOW) because of the pull-up.
+  // Debounce, then flip the latch on each press (falling edge).
+  bool reading = digitalRead(BUTTON_PIN);
+  if (reading != lastButtonReading) lastButtonChange = millis();
+  lastButtonReading = reading;
+  if (millis() - lastButtonChange >= DEBOUNCE_MS && reading != stableButtonState) {
+    stableButtonState = reading;
+    if (stableButtonState == LOW) latched = !latched;
+  }
+  digitalWrite(LED2_PIN, latched);
+  if (!latched) firePlaying = false; // turning the button off cuts the speech
+
+  // Once the sample has finished (and the ISR has returned the PWM to 0), give
+  // the buzzer pin back to the pitch tone.
+  if (speechRouted && !firePlaying && !speechHot) {
+    ledcAttachPin(BUZZER_PIN, TONE_LEDC_CH);
+    speechRouted = false;
+  }
+
+  float raw = analogRead(POT_PIN) / 4095.0f;
+  smoothedPot += POT_SMOOTHING * (raw - smoothedPot);
+
+  // Exponential mapping so equal pot turns give equal musical intervals.
+  // Inverted vs. the blink interval: slow blink (pot high) = low pitch.
+  // Only update the tone when the pitch changes, to avoid glitching the output.
+  // (While "fire" plays, the tone channel keeps running but isn't on the pin.)
+  int wantedPitchHz = 0;
+  if (latched) wantedPitchHz = (int)(PITCH_MIN_HZ * powf(PITCH_MAX_HZ / PITCH_MIN_HZ, 1.0f - smoothedPot));
+  if (wantedPitchHz != currentPitchHz) {
+    currentPitchHz = wantedPitchHz;
+    ledcWriteTone(TONE_LEDC_CH, currentPitchHz); // 0 = silent
+  }
+
+  // Non-blocking timing so pot changes apply immediately, not after a delay().
+  unsigned long interval = BLINK_MIN_MS + smoothedPot * (BLINK_MAX_MS - BLINK_MIN_MS);
+  unsigned long now = millis();
+  if (now - lastToggle >= interval) {
+    lastToggle = now;
+    ledOn = !ledOn;
+    digitalWrite(LED_PIN, ledOn);
+    // Say "fire" on each blink-on. If the previous one is still playing (fast
+    // blink), let it finish rather than restarting it mid-word.
+    if (ledOn && latched && !firePlaying) {
+      ledcAttachPin(BUZZER_PIN, SPEECH_LEDC_CH);
+      speechRouted = true;
+      firePos = 0;
+      firePlaying = true;
+    }
+  }
+}

@@ -1,0 +1,78 @@
+# ESP32-S3 Clap-Triggered Alarm
+
+A copy of the project notes doc (also kept live at
+https://claude.ai/code/artifact/2f8ae303-325a-4aa8-af59-80cae7dc3c63), for the
+"DHH Fire Alarm" GitHub-connected project to reference alongside the code.
+
+## Overview
+
+An ESP32-S3 DevKitC-1 board (PlatformIO, Arduino framework) that blinks an LED, speaks "fire" through a buzzer, and arms itself when it hears a clap.
+
+- An LED blinks at a rate set by a potentiometer.
+- A second LED and a buzzer only activate while the system is "armed."
+- Clapping near a microphone arms it. A push button disarms it - the button can no longer arm it, only turn it off.
+- While armed, the buzzer speaks the word "fire" (synthesized speech, played back as PWM audio) on every blink.
+
+The firmware lives in one file, `src/main.cpp`.
+
+## Hardware & wiring
+
+**Parts:** ESP32-S3 DevKitC-1, 2 LEDs + 330Ω resistors, 10k potentiometer, momentary push button, passive buzzer/piezo module (no onboard oscillator - it must be driven at an audio frequency, it can't just be switched on/off), HW-485 microphone breakout board.
+
+| Pin | Connects to | Notes |
+| --- | --- | --- |
+| GPIO7 | LED 1 (blink) anode, via resistor to GND | Blinks at the pot's rate |
+| GPIO6 | Potentiometer wiper | Outer legs to 3.3V and GND (not 5V - ADC pin isn't 5V tolerant) |
+| GPIO5 | Push button, other leg to GND | Uses the internal pull-up; disarms the system only |
+| GPIO4 | LED 2 ("armed") anode, via resistor to GND | Lit while armed |
+| GPIO3 | Buzzer I/O pin | Driven as PWM audio (LEDC peripheral) |
+| GPIO8 | Mic's AOUT (analog output) pin | ADC1_CH7; raw waveform, sampled for the clap detector |
+| 3.3V / GND | Mic's VCC / GND | |
+
+The mic's DOUT (digital threshold) pin is not used - an earlier version used it, but it was replaced by analyzing the raw AOUT signal instead (see Clap detector, below). It was previously wired to GPIO17; that pin is now free.
+
+## Firmware behavior
+
+`loop()` reads the button, runs the clap detector, reads the pot, and toggles the blink - all non-blocking except the ~16ms clap-detection window (see below).
+
+- **Blink rate:** the pot value (smoothed with a one-pole filter) maps to a blink interval between 50ms (fast) and 1000ms (slow).
+- **Arming (`latched` flag):** starts `false`. A detected clap sets it `true`. The button can only set it back to `false` - it no longer toggles arming.
+- **LED 2:** simply mirrors the `latched` flag.
+- **Speech ("fire"):** on every blink-on, while armed, the buzzer plays a pre-recorded "fire" sample. Since the ESP32-S3 has no DAC, the sample is 8-bit PCM played back as PWM (a fast fixed carrier whose duty cycle follows the waveform), driven by a hardware timer interrupt so it doesn't block the rest of the loop.
+- **Generating the sample:** `tools/make_words.py` uses macOS's `say` + `afconvert` to synthesize a word, trims silence, boosts high frequencies (piezo buzzers reproduce highs much better than lows), and writes it into `src/words.h`. Re-run it with a different word list to change what's spoken.
+
+Earlier iterations of this project also had the buzzer produce a plain adjustable-pitch tone and, separately, cycle through multiple spoken words ("fitter," "happier," "more," "productive") - both were tried and then reverted back to a single fixed pitch/word at the user's request. The current version says only "fire."
+
+## Clap detector
+
+This is a hand-tuned heuristic, not trained machine learning. It samples the mic's raw analog waveform and runs an FFT to tell a clap apart from other loud sounds, rather than trusting the mic board's built-in threshold comparator.
+
+**How it works, every ~16ms window (256 samples at 16kHz):**
+1. Sample the mic, remove its DC bias, run an FFT (`arduinoFFT` library).
+2. Compute three features from the magnitude spectrum.
+3. Flag it as a clap only if all three cross their thresholds, and it's been at least 300ms since the last one (a refractory period, so one clap's decay tail can't double-trigger or fight the button).
+
+| Feature | What it measures | Why it helps |
+| --- | --- | --- |
+| Energy | Overall loudness | Rejects quiet background noise |
+| Spectral flatness | Broadband burst vs. a narrow pitch (0 = pure tone, 1 = white-noise-like) | Rejects hums, tones, and most sustained speech |
+| Onset ratio | Loudness now vs. a rolling background average | Rejects sounds that rise gradually, like music, versus a sudden clap |
+
+**Current thresholds (in `src/main.cpp`):** `ENERGY_MIN_THRESHOLD = 3000`, `FLATNESS_MIN_THRESHOLD = 0.35`, `ONSET_MIN_RATIO = 4.0`. These are starting guesses and need tuning against real readings - the firmware prints live `energy / flatness / onsetRatio / background` values over serial every 150ms, plus a `<-- CLAP` tag when one is detected.
+
+**Future upgrade path:** true trained recognition of specific words or sounds (rejecting some, accepting others, the way a wake-word engine does) would need a digital I2S/PDM mic and a trained model - e.g. Edge Impulse or TensorFlow Lite Micro. That's a materially bigger project than this heuristic and hasn't been started.
+
+## Open items & next steps
+
+**Code-adjacent, still pending:**
+- Record real `energy` / `flatness` / `onsetRatio` values (quiet, talking, clapping) from the serial monitor and set the three thresholds in `src/main.cpp` accordingly.
+
+**Non-code, to work through:**
+
+| Item | Notes |
+| --- | --- |
+| Enclosure | Box/panel to mount the board, both LEDs, pot, button, buzzer, and mic with the mic's diaphragm exposed |
+| Panel layout | Where each control sits, labeling, any front-panel graphics |
+| Parts sourcing & cost | Confirm exact part numbers/suppliers for the pot, button, buzzer, and mic board; total BOM cost |
+| Power | USB power only, or add a battery + regulator for portable use |
+| Mic placement | How exposed/shielded the mic needs to be so clapping is reliably picked up without excess handling noise |
