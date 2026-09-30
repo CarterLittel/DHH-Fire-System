@@ -25,16 +25,17 @@ exactly when an alarm is most likely to be missed.
 
 ## Who it's for
 
-- Deaf and hard of hearing young adults, college students and renters who can't
-  wire into a building's alarm system.
-- People who travel: it has to work in a hotel or Airbnb with no special wiring
-  and fit in a carry-on.
+Deaf **college students, renters and travelers**: people who can't wire into a
+building's alarm system and need something that works in a dorm, an apartment,
+a hotel or an Airbnb with no special wiring. It must work on campuses.
 
 ## Requirements
 
 What the product must achieve:
 
-- **Portable**, and allowed in carry-on luggage (battery choice matters).
+- **Portable** enough to travel. Airline battery limits mainly affect our own
+  bed shaker (a separate add-on product); the sensor unit only needs a small
+  backup battery to keep alerting for a short while if power is cut.
 - **No wiring to the smoke or CO alarm.** It hears the alarm acoustically.
 - **Triggers remote devices** such as a bed shaker, extra light units in other
   rooms, and eventually lamps on smart outlets and wearables.
@@ -44,7 +45,9 @@ What the product must achieve:
 - **Keeps working even if the company doesn't exist.** Device-to-device
   alerting must never depend on our servers or accounts.
 - **Ordinary product listing only** (UL / normal consumer electronics), not a
-  medical or fire-safety-code device.
+  medical or fire-safety-code device. We will still follow UL 1971 limits
+  (e.g. strobe flash rates), but won't pursue UL 1971 certification unless it
+  becomes required or is very easy.
 
 Constraints: marketed toward young people and toward colleges.
 
@@ -63,7 +66,11 @@ Specifications (measurable targets) are still to be written.
   detector, and flashes its light. Target chip is an ESP32-S3 (dev board:
   ESP32-S3 DevKitC-1 N16R8, 16 MB flash, 8 MB PSRAM).
 - **Bed shaker and satellite units:** linked to the main unit over an ESP-NOW
-  mesh, so one alarm reaches the bedroom, the bathroom, and so on.
+  mesh, so one alarm reaches the bedroom, the bathroom, and so on. Our own bed
+  shaker is a separate add-on product; the system should also work with bed
+  shakers already on the market.
+- **Backup battery:** a small battery in the main unit keeps it alerting briefly
+  if a fire cuts the power.
 - **One chip does it all:** detection, the ESP-NOW mesh, Bluetooth, and joining
   the user's home Wi-Fi run together on a single ESP32-S3. The device never runs
   its own Wi-Fi hotspot, so a phone never has to leave its home network. ESP-NOW
@@ -80,18 +87,20 @@ Specifications (measurable targets) are still to be written.
 - **Open requirement:** alerts to people elsewhere (for example, a parent of a
   deaf child home alone) must also work without our servers, using something
   standard such as email or a user-chosen open push service. Not yet decided.
-- Known gap: locked-down campus Wi-Fi blocks remote alerts. A cellular module is
-  a possible, non-preferred future option.
+- Known gap: locked-down campus Wi-Fi can block remote alerts. The device itself
+  (detection, lights, shaker, phone over Bluetooth) must work on campus; remote
+  notifications there are lower priority. A cellular module is a possible,
+  non-preferred future option.
 
 ## Detection
 
 Alarm sounds are recognized with a hand-tuned FFT heuristic on the ESP32-S3
 (energy, spectral flatness, onset), not a trained model. Doorbells are being
-used as the proof of concept for detection and noise rejection. There is no
-smart-doorbell (e.g. Ring) integration; doorbell alerts may come back later as a
-feature.
+used as the proof of concept for detection and noise rejection. Doorbell
+alerts are planned as a secondary feature later. There is no smart-doorbell
+(e.g. Ring) integration.
 
-The detector needs to recognize both common smoke-alarm sounds: the
+The detector will recognize both common smoke-alarm sounds: the
 traditional ~3.1 kHz T3 chirp and the 520 Hz low-frequency sounder that NFPA 72
 now requires in sleeping areas.
 
