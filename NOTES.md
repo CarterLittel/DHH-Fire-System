@@ -4,6 +4,9 @@ A copy of the project notes doc (also kept live at
 https://claude.ai/code/artifact/2f8ae303-325a-4aa8-af59-80cae7dc3c63), for the
 "DHH Fire Alarm" GitHub-connected project to reference alongside the code.
 
+> Mic preamp, ADC biasing and the clap capture rig are documented in
+> [docs/preamp-and-clap-capture.md](docs/preamp-and-clap-capture.md).
+
 ## Overview
 
 An ESP32-S3 DevKitC-1 board (PlatformIO, Arduino framework) that blinks an LED, speaks "fire" through a buzzer, and arms itself when it hears a clap.
