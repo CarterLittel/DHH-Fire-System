@@ -6,8 +6,13 @@
 #define POT_PIN 6 // ADC1_CH5
 #define BUTTON_PIN 5 // button to GND, uses internal pull-up
 #define LED2_PIN 4   // follows the latched button state
+// Strapping pin (sets the boot mode) - works fine as an output, but keep it
+// in mind if boot problems ever show up (see docs/preamp-and-clap-capture.md).
 #define BUZZER_PIN 3 // passive buzzer module I/O pin, driven by LEDC PWM
-#define MIC_AOUT_PIN 8 // HW-485 mic's analog output (ADC1_CH7), not its DOUT pin
+// Mic signal now comes through the TL072 preamp, not the HW-485 breakout's
+// AOUT pin directly - see docs/preamp-and-clap-capture.md for the bias/clamp
+// circuit between the preamp and this pin.
+#define MIC_PIN 8 // ADC1_CH7
 
 // The S3 has no DAC, so the spoken words are played as PWM: a fixed fast carrier
 // whose duty cycle follows the waveform, updated at WORD_SAMPLE_RATE by a timer.
@@ -23,9 +28,9 @@
 
 // --- Clap detector -----------------------------------------------------
 // Samples the mic's raw analog signal and runs an FFT on each window, rather
-// than trusting the sensor board's built-in threshold comparator. A clap is a
-// short, broadband, sudden burst of energy - quite different from a sustained
-// tone or a hum - so three features tell it apart from other loud sounds:
+// than trusting a built-in threshold comparator. A clap is a short, broadband,
+// sudden burst of energy - quite different from a sustained tone or a hum -
+// so three features tell it apart from other loud sounds:
 //   1. energy      - is it loud at all? (rejects background noise)
 //   2. flatness    - is the sound broadband, not one dominant pitch? (rejects
 //                    tones, buzzes, hums, and most sustained speech)
@@ -35,6 +40,8 @@
 // below against the live feature prints on serial - clap, talk, and make
 // background noise near the mic, watch the numbers, and set the thresholds
 // just above what background/talking reaches and just below what claps reach.
+// Claps are only a stepping stone toward recognizing smoke/CO alarm sirens -
+// see docs/preamp-and-clap-capture.md.
 #define FFT_SAMPLES      256
 #define FFT_SAMPLE_RATE  16000 // Hz; must be a clean divide for the sample ISR math below
 #define ENERGY_MIN_THRESHOLD    3000.0  // minimum loudness to even consider it
@@ -52,6 +59,26 @@ double backgroundEnergy = 0.0;
 unsigned long lastClapTime = 0;
 unsigned long lastFeaturePrint = 0;
 
+// --- Clap capture rig ----------------------------------------------------
+// Collects labeled audio clips over serial so they can be tuned/trained on
+// offline, instead of just thresholds guessed from the live feature prints.
+// A rolling buffer always holds the last CAPTURE_PRE_MS of audio; pressing
+// either button saves that pre-roll plus the next CAPTURE_POST_MS, so a clap
+// that lands right as the button is pressed is never missed. See
+// docs/preamp-and-clap-capture.md for the capture design and the companion
+// tools/receive_clip.py script that turns the serial stream into WAV files.
+#define CAPTURE_CLAP_BUTTON_PIN    15 // button to GND, uses internal pull-up
+#define CAPTURE_NOTCLAP_BUTTON_PIN 16 // button to GND, uses internal pull-up
+#define RECORDING_LED_PIN          17 // lit while the post-press capture runs (freed when the mic's old DOUT pin stopped being used)
+
+#define CAPTURE_PRE_MS   500
+#define CAPTURE_POST_MS 1000
+#define CAPTURE_PRE_SAMPLES  (FFT_SAMPLE_RATE * CAPTURE_PRE_MS / 1000)
+#define CAPTURE_POST_SAMPLES (FFT_SAMPLE_RATE * CAPTURE_POST_MS / 1000)
+
+int16_t preTriggerRing[CAPTURE_PRE_SAMPLES];
+uint32_t ringWriteIndex = 0; // next slot to write; also the oldest sample once the ring has filled
+
 float smoothedPot = 0.0f;
 bool ledOn = false;
 unsigned long lastToggle = 0;
@@ -64,12 +91,32 @@ volatile uint32_t wordLength = 0;
 volatile uint32_t wordPos = 0;
 int nextWord = 0;                  // which word the next blink says
 
-// The clap detector turns this on; the button is now only how you turn it back
-// off, not how you start it.
+// The clap detector turns this on; the arm button is now only how you turn it
+// back off, not how you start it.
 bool latched = false;
-bool lastButtonReading = HIGH;     // raw reading from the previous loop
-bool stableButtonState = HIGH;     // debounced state
-unsigned long lastButtonChange = 0;
+
+// Debounces one momentary button and reports the press edge (HIGH -> LOW)
+// exactly once per press, however long it's held.
+struct Debouncer {
+  bool lastReading = HIGH;
+  bool stableState = HIGH;
+  unsigned long lastChange = 0;
+
+  bool pressedEdge(int pin) {
+    bool reading = digitalRead(pin);
+    if (reading != lastReading) lastChange = millis();
+    lastReading = reading;
+    if (millis() - lastChange >= DEBOUNCE_MS && reading != stableState) {
+      stableState = reading;
+      return stableState == LOW;
+    }
+    return false;
+  }
+};
+
+Debouncer armButton;
+Debouncer clapButton;
+Debouncer notClapButton;
 
 // Runs at WORD_SAMPLE_RATE: outputs the next sample as a PWM duty cycle.
 void IRAM_ATTR onSampleTimer() {
@@ -83,6 +130,18 @@ void IRAM_ATTR onSampleTimer() {
   }
 }
 
+// Reads one mic sample, centers it around 0 (raw readings sit near mid-scale,
+// biased there by the preamp circuit - see docs/preamp-and-clap-capture.md),
+// and pushes it into the rolling pre-trigger ring buffer. Returns the raw
+// (uncentered) reading for callers that also need it, e.g. for the FFT.
+int sampleMic() {
+  int raw = analogRead(MIC_PIN);
+  int16_t centered = (int16_t)constrain((raw - 2048) * 16, -32768, 32767);
+  preTriggerRing[ringWriteIndex] = centered;
+  ringWriteIndex = (ringWriteIndex + 1) % CAPTURE_PRE_SAMPLES;
+  return raw;
+}
+
 // Captures one window from the mic and returns true if it looks like a clap.
 // Blocks for about FFT_SAMPLES / FFT_SAMPLE_RATE seconds (16ms at the defaults)
 // while it samples - short enough not to hurt the blink/button responsiveness.
@@ -91,12 +150,12 @@ bool captureAndCheckForClap() {
   uint32_t nextSampleTime = micros();
   for (int i = 0; i < FFT_SAMPLES; i++) {
     while ((int32_t)(micros() - nextSampleTime) < 0) {} // wait until this sample is due
-    vReal[i] = (double)analogRead(MIC_AOUT_PIN);
+    vReal[i] = (double)sampleMic();
     vImag[i] = 0.0;
     nextSampleTime += sampleIntervalUs;
   }
 
-  // Remove the mic board's DC bias so the FFT sees only the AC waveform.
+  // Remove the mic's DC bias so the FFT sees only the AC waveform.
   double mean = 0.0;
   for (int i = 0; i < FFT_SAMPLES; i++) mean += vReal[i];
   mean /= FFT_SAMPLES;
@@ -144,11 +203,43 @@ bool captureAndCheckForClap() {
   return isClap;
 }
 
+// Streams one labeled clip over serial: the pre-trigger ring buffer (audio
+// from just before the button press), then CAPTURE_POST_SAMPLES captured live
+// - one sample per line, plain decimal, so tools/receive_clip.py can read it
+// with nothing fancier than readline(). Blocks for about CAPTURE_POST_MS.
+void performClipCapture(const char *label) {
+  digitalWrite(RECORDING_LED_PIN, HIGH);
+
+  uint32_t totalSamples = CAPTURE_PRE_SAMPLES + CAPTURE_POST_SAMPLES;
+  Serial.printf("CLIP label=%s rate=%d samples=%u\n", label, FFT_SAMPLE_RATE, totalSamples);
+
+  // Oldest sample in the ring is the one about to be overwritten next.
+  for (uint32_t i = 0; i < CAPTURE_PRE_SAMPLES; i++) {
+    uint32_t idx = (ringWriteIndex + i) % CAPTURE_PRE_SAMPLES;
+    Serial.println(preTriggerRing[idx]);
+  }
+
+  const uint32_t sampleIntervalUs = 1000000UL / FFT_SAMPLE_RATE;
+  uint32_t nextSampleTime = micros();
+  for (uint32_t i = 0; i < CAPTURE_POST_SAMPLES; i++) {
+    while ((int32_t)(micros() - nextSampleTime) < 0) {}
+    int raw = sampleMic();
+    nextSampleTime += sampleIntervalUs;
+    Serial.println((int16_t)constrain((raw - 2048) * 16, -32768, 32767));
+  }
+
+  Serial.println("END");
+  digitalWrite(RECORDING_LED_PIN, LOW);
+}
+
 void setup() {
   Serial.begin(115200);
   pinMode(LED_PIN, OUTPUT);
   pinMode(LED2_PIN, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
+  pinMode(CAPTURE_CLAP_BUTTON_PIN, INPUT_PULLUP);
+  pinMode(CAPTURE_NOTCLAP_BUTTON_PIN, INPUT_PULLUP);
+  pinMode(RECORDING_LED_PIN, OUTPUT);
 
   ledcSetup(BUZZER_LEDC_CH, BUZZER_PWM_HZ, BUZZER_PWM_BITS);
   ledcAttachPin(BUZZER_PIN, BUZZER_LEDC_CH);
@@ -159,25 +250,23 @@ void setup() {
   timerAlarmEnable(sampleTimer);
 
   analogReadResolution(12);
+  analogSetPinAttenuation(MIC_PIN, ADC_11db); // ~0-3.1V range, most linear 0.15-2.5V
   smoothedPot = analogRead(POT_PIN) / 4095.0f;
 }
 
 void loop() {
-  // Pressed pulls the pin to GND (LOW) because of the pull-up.
-  // Debounce, then turn the latch off on each press. The button can no longer
-  // turn it on - only a detected clap does that now.
-  bool reading = digitalRead(BUTTON_PIN);
-  if (reading != lastButtonReading) lastButtonChange = millis();
-  lastButtonReading = reading;
-  if (millis() - lastButtonChange >= DEBOUNCE_MS && reading != stableButtonState) {
-    stableButtonState = reading;
-    if (stableButtonState == LOW) latched = false;
-  }
+  // The arm button can only disarm - only a detected clap arms it.
+  if (armButton.pressedEdge(BUTTON_PIN)) latched = false;
+
+  // Clip capture takes priority over a blink/detection cycle so the recorded
+  // audio starts right at the button press, not up to 16ms late.
+  if (clapButton.pressedEdge(CAPTURE_CLAP_BUTTON_PIN)) performClipCapture("clap");
+  if (notClapButton.pressedEdge(CAPTURE_NOTCLAP_BUTTON_PIN)) performClipCapture("not_clap");
 
   if (captureAndCheckForClap()) latched = true;
 
   digitalWrite(LED2_PIN, latched);
-  if (!latched) wordPlaying = false; // turning the button off cuts the speech
+  if (!latched) wordPlaying = false; // disarming cuts the speech
 
   float raw = analogRead(POT_PIN) / 4095.0f;
   smoothedPot += POT_SMOOTHING * (raw - smoothedPot);
