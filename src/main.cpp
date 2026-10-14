@@ -79,6 +79,21 @@ unsigned long lastFeaturePrint = 0;
 int16_t preTriggerRing[CAPTURE_PRE_SAMPLES];
 uint32_t ringWriteIndex = 0; // next slot to write; also the oldest sample once the ring has filled
 
+// --- Mic gain check ------------------------------------------------------
+// Run this before recording anything: it tells you whether to turn the
+// preamp's gain up or down, instead of guessing from the clap-detector's
+// feature prints. Pressing the arm/disarm button samples for GAIN_CHECK_MS
+// and reports the raw min/max and a verdict - make noise near the mic
+// (eventually a smoke/CO alarm sound) during that window.
+#define GAIN_CHECK_MS 1000
+#define GAIN_CHECK_SAMPLES (FFT_SAMPLE_RATE * GAIN_CHECK_MS / 1000)
+#define ADC_MAX_COUNT 4095
+#define ADC_FULL_SCALE_V 3.1f    // approx, with ADC_11db attenuation (see docs/preamp-and-clap-capture.md)
+#define RAIL_MARGIN_COUNTS 50    // this close to 0/4095 counts as hitting the rail
+#define LINEAR_LOW_COUNTS  200   // ~0.15V, the ADC's documented linear floor
+#define LINEAR_HIGH_COUNTS 3300  // ~2.5V, the ADC's documented linear ceiling
+#define GOOD_SWING_MIN_COUNTS 800 // starting guess for "loud enough" - retune by ear/eye
+
 float smoothedPot = 0.0f;
 bool ledOn = false;
 unsigned long lastToggle = 0;
@@ -232,6 +247,39 @@ void performClipCapture(const char *label) {
   digitalWrite(RECORDING_LED_PIN, LOW);
 }
 
+// Samples for GAIN_CHECK_MS, tracking the raw min/max, and prints a verdict
+// on whether the preamp's gain needs to go up or down. Blocks for about
+// GAIN_CHECK_MS while it samples.
+void performGainCheck() {
+  Serial.println("Gain check: make noise near the mic for the next 1s...");
+
+  int peakMin = ADC_MAX_COUNT, peakMax = 0;
+  const uint32_t sampleIntervalUs = 1000000UL / FFT_SAMPLE_RATE;
+  uint32_t nextSampleTime = micros();
+  for (uint32_t i = 0; i < GAIN_CHECK_SAMPLES; i++) {
+    while ((int32_t)(micros() - nextSampleTime) < 0) {}
+    int raw = sampleMic();
+    if (raw < peakMin) peakMin = raw;
+    if (raw > peakMax) peakMax = raw;
+    nextSampleTime += sampleIntervalUs;
+  }
+
+  int swing = peakMax - peakMin;
+  Serial.printf("  min=%d (%.2fV)  max=%d (%.2fV)  swing=%d counts\n",
+                peakMin, peakMin * ADC_FULL_SCALE_V / ADC_MAX_COUNT,
+                peakMax, peakMax * ADC_FULL_SCALE_V / ADC_MAX_COUNT, swing);
+
+  if (peakMin <= RAIL_MARGIN_COUNTS || peakMax >= ADC_MAX_COUNT - RAIL_MARGIN_COUNTS) {
+    Serial.println("  CLIPPING AT THE RAILS - decrease gain");
+  } else if (peakMin < LINEAR_LOW_COUNTS || peakMax > LINEAR_HIGH_COUNTS) {
+    Serial.println("  Outside the ADC's linear range - decrease gain a bit");
+  } else if (swing < GOOD_SWING_MIN_COUNTS) {
+    Serial.println("  Too quiet - increase gain");
+  } else {
+    Serial.println("  Gain looks good");
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   pinMode(LED_PIN, OUTPUT);
@@ -255,8 +303,12 @@ void setup() {
 }
 
 void loop() {
-  // The arm button can only disarm - only a detected clap arms it.
-  if (armButton.pressedEdge(BUTTON_PIN)) latched = false;
+  // The arm button can only disarm - only a detected clap arms it. It also
+  // runs the mic gain check, which is a no-op for arming either way.
+  if (armButton.pressedEdge(BUTTON_PIN)) {
+    latched = false;
+    performGainCheck();
+  }
 
   // Clip capture takes priority over a blink/detection cycle so the recorded
   // audio starts right at the button press, not up to 16ms late.

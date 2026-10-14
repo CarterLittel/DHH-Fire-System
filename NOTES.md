@@ -20,19 +20,22 @@ The firmware lives in one file, `src/main.cpp`.
 
 ## Hardware & wiring
 
-**Parts:** ESP32-S3 DevKitC-1, 2 LEDs + 330Ω resistors, 10k potentiometer, momentary push button, passive buzzer/piezo module (no onboard oscillator - it must be driven at an audio frequency, it can't just be switched on/off), HW-485 microphone breakout board.
+**Parts:** ESP32-S3 DevKitC-1, 3 LEDs + 330Ω resistors, 10k potentiometer, 3 momentary push buttons, passive buzzer/piezo module (no onboard oscillator - it must be driven at an audio frequency, it can't just be switched on/off), electret mic + TL072 preamp (see [docs/preamp-and-clap-capture.md](docs/preamp-and-clap-capture.md) for that circuit).
 
 | Pin | Connects to | Notes |
 | --- | --- | --- |
 | GPIO7 | LED 1 (blink) anode, via resistor to GND | Blinks at the pot's rate |
 | GPIO6 | Potentiometer wiper | Outer legs to 3.3V and GND (not 5V - ADC pin isn't 5V tolerant) |
-| GPIO5 | Push button, other leg to GND | Uses the internal pull-up; disarms the system only |
+| GPIO5 | Arm/disarm button, other leg to GND | Uses the internal pull-up; disarms the system only - arming only comes from a detected clap. Also triggers a mic gain check (prints to serial) |
 | GPIO4 | LED 2 ("armed") anode, via resistor to GND | Lit while armed |
-| GPIO3 | Buzzer I/O pin | Driven as PWM audio (LEDC peripheral) |
-| GPIO8 | Mic's AOUT (analog output) pin | ADC1_CH7; raw waveform, sampled for the clap detector |
-| 3.3V / GND | Mic's VCC / GND | |
+| GPIO3 | Buzzer I/O pin | Driven as PWM audio (LEDC peripheral). Strapping pin - works fine as an output, but keep it in mind if boot problems ever show up |
+| GPIO8 | Mic preamp output, through the bias/clamp network | ADC1_CH7; raw waveform, sampled for the clap detector and the gain check |
+| GPIO15 | "Clap" capture button, other leg to GND | Uses the internal pull-up; saves a labeled clip over serial |
+| GPIO16 | "Not clap" capture button, other leg to GND | Uses the internal pull-up; saves a labeled clip over serial |
+| GPIO17 | Recording LED anode, via resistor to GND | Lit while a capture button's post-press window is recording |
+| 3.3V / GND | Preamp supply (see docs/preamp-and-clap-capture.md for the actual rails it needs) | |
 
-The mic's DOUT (digital threshold) pin is not used - an earlier version used it, but it was replaced by analyzing the raw AOUT signal instead (see Clap detector, below). It was previously wired to GPIO17; that pin is now free.
+GPIO15-17 are for the clap capture rig (see Clap capture rig, below) and aren't needed for normal arm/disarm operation.
 
 ## Firmware behavior
 
@@ -64,6 +67,25 @@ This is a hand-tuned heuristic, not trained machine learning. It samples the mic
 **Current thresholds (in `src/main.cpp`):** `ENERGY_MIN_THRESHOLD = 3000`, `FLATNESS_MIN_THRESHOLD = 0.35`, `ONSET_MIN_RATIO = 4.0`. These are starting guesses and need tuning against real readings - the firmware prints live `energy / flatness / onsetRatio / background` values over serial every 150ms, plus a `<-- CLAP` tag when one is detected.
 
 **Future upgrade path:** true trained recognition of specific words or sounds (rejecting some, accepting others, the way a wake-word engine does) would need a digital I2S/PDM mic and a trained model - e.g. Edge Impulse or TensorFlow Lite Micro. That's a materially bigger project than this heuristic and hasn't been started.
+
+## Mic gain check
+
+Before recording any clips, press the arm/disarm button (GPIO5) and make noise near the mic for the second that follows - it also disarms, which is a no-op if nothing's armed yet. The firmware samples for 1s, tracks the min/max raw ADC reading, and prints a verdict:
+
+- **"CLIPPING AT THE RAILS - decrease gain"** - the signal hit (or nearly hit) 0 or 4095 counts. Turn the gain down.
+- **"Outside the ADC's linear range - decrease gain a bit"** - inside the hard rails, but outside the ADC's documented linear region (about 0.15-2.5V). Still worth backing off.
+- **"Too quiet - increase gain"** - well inside the linear range, but the peak-to-peak swing is small. Turn the gain up.
+- **"Gain looks good"** - in range and loud enough.
+
+It also prints the raw min/max counts and their approximate voltage, so you can log numbers across trials rather than going by the verdict alone. The "loud enough" swing threshold (`GOOD_SWING_MIN_COUNTS` in `src/main.cpp`) is a starting guess, same as the clap detector's thresholds - adjust it if it calls "good" too early or too late relative to what actually sounds clear.
+
+## Clap capture rig
+
+Collects labeled audio clips over serial, to tune or train the detector offline instead of guessing thresholds from the live feature prints alone. See [docs/preamp-and-clap-capture.md](docs/preamp-and-clap-capture.md) for the design rationale (rolling pre-trigger buffer, why negatives matter, why claps are only a stepping stone toward recognizing smoke/CO sirens).
+
+- Press the "clap" button (GPIO15) or "not clap" button (GPIO16); the recording LED (GPIO17) lights while the post-press second is captured.
+- Each clip streams over serial (one sample per line) as `CLIP label=... rate=16000 samples=...`, ending with `END`.
+- Run `tools/receive_clip.py` on your computer first (`pip3 install pyserial` if needed) - it listens on serial and saves each clip to `data/<label>/NNNN.wav`.
 
 ## Open items & next steps
 
