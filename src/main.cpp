@@ -1,11 +1,13 @@
 #include <Arduino.h>
 #include <arduinoFFT.h>
+#include <Adafruit_NeoPixel.h>
 #include "words.h"
 
 #define LED_PIN 7
 #define POT_PIN 6 // ADC1_CH5
 #define BUTTON_PIN 5 // button to GND, uses internal pull-up
-#define LED2_PIN 4   // follows the latched button state
+// GPIO4 is free - it used to carry a plain "armed" LED, now folded into the
+// status NeoPixel below.
 // Strapping pin (sets the boot mode) - works fine as an output, but keep it
 // in mind if boot problems ever show up (see docs/preamp-and-clap-capture.md).
 #define BUZZER_PIN 3 // passive buzzer module I/O pin, driven by LEDC PWM
@@ -69,7 +71,6 @@ unsigned long lastFeaturePrint = 0;
 // tools/receive_clip.py script that turns the serial stream into WAV files.
 #define CAPTURE_CLAP_BUTTON_PIN    15 // button to GND, uses internal pull-up
 #define CAPTURE_NOTCLAP_BUTTON_PIN 16 // button to GND, uses internal pull-up
-#define RECORDING_LED_PIN          17 // lit while the post-press capture runs (freed when the mic's old DOUT pin stopped being used)
 
 #define CAPTURE_PRE_MS   500
 #define CAPTURE_POST_MS 1000
@@ -78,6 +79,25 @@ unsigned long lastFeaturePrint = 0;
 
 int16_t preTriggerRing[CAPTURE_PRE_SAMPLES];
 uint32_t ringWriteIndex = 0; // next slot to write; also the oldest sample once the ring has filled
+
+// --- Status NeoPixel ------------------------------------------------------
+// One pixel, replacing the old plain "armed" LED (was GPIO4) and recording
+// LED (was also GPIO17, now shared with this). This module's data order is
+// RGB, not the usual NeoPixel GRB, hence NEO_RGB below.
+#define NEOPIXEL_PIN 17
+#define IDLE_BLINK_MS 250 // on/off period while waiting; each "on" steps to the next rainbow hue
+Adafruit_NeoPixel pixel(1, NEOPIXEL_PIN, NEO_RGB + NEO_KHZ800);
+
+uint16_t idleHue = 0;
+bool idlePixelOn = false;
+unsigned long lastIdleBlink = 0;
+
+void setPixelIdle() { // call once right before returning to the waiting state
+  idlePixelOn = false;
+  lastIdleBlink = millis();
+  pixel.setPixelColor(0, 0);
+  pixel.show();
+}
 
 // --- Mic gain check ------------------------------------------------------
 // Run this before recording anything: it tells you whether to turn the
@@ -223,7 +243,8 @@ bool captureAndCheckForClap() {
 // - one sample per line, plain decimal, so tools/receive_clip.py can read it
 // with nothing fancier than readline(). Blocks for about CAPTURE_POST_MS.
 void performClipCapture(const char *label) {
-  digitalWrite(RECORDING_LED_PIN, HIGH);
+  pixel.setPixelColor(0, pixel.Color(0, 255, 0)); // green: recording a test sound
+  pixel.show();
 
   uint32_t totalSamples = CAPTURE_PRE_SAMPLES + CAPTURE_POST_SAMPLES;
   Serial.printf("CLIP label=%s rate=%d samples=%u\n", label, FFT_SAMPLE_RATE, totalSamples);
@@ -244,13 +265,15 @@ void performClipCapture(const char *label) {
   }
 
   Serial.println("END");
-  digitalWrite(RECORDING_LED_PIN, LOW);
+  setPixelIdle();
 }
 
 // Samples for GAIN_CHECK_MS, tracking the raw min/max, and prints a verdict
 // on whether the preamp's gain needs to go up or down. Blocks for about
 // GAIN_CHECK_MS while it samples.
 void performGainCheck() {
+  pixel.setPixelColor(0, pixel.Color(255, 0, 0)); // red: recording the gain check
+  pixel.show();
   Serial.println("Gain check: make noise near the mic for the next 1s...");
 
   int peakMin = ADC_MAX_COUNT, peakMax = 0;
@@ -278,16 +301,19 @@ void performGainCheck() {
   } else {
     Serial.println("  Gain looks good");
   }
+
+  setPixelIdle();
 }
 
 void setup() {
   Serial.begin(115200);
   pinMode(LED_PIN, OUTPUT);
-  pinMode(LED2_PIN, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   pinMode(CAPTURE_CLAP_BUTTON_PIN, INPUT_PULLUP);
   pinMode(CAPTURE_NOTCLAP_BUTTON_PIN, INPUT_PULLUP);
-  pinMode(RECORDING_LED_PIN, OUTPUT);
+
+  pixel.begin();
+  setPixelIdle();
 
   ledcSetup(BUZZER_LEDC_CH, BUZZER_PWM_HZ, BUZZER_PWM_BITS);
   ledcAttachPin(BUZZER_PIN, BUZZER_LEDC_CH);
@@ -317,8 +343,23 @@ void loop() {
 
   if (captureAndCheckForClap()) latched = true;
 
-  digitalWrite(LED2_PIN, latched);
   if (!latched) wordPlaying = false; // disarming cuts the speech
+
+  // Waiting-state indicator: blink on/off every IDLE_BLINK_MS, stepping to the
+  // next rainbow hue each time it turns on. No longer shows armed vs.
+  // disarmed - just "board is alive and not currently recording something."
+  unsigned long nowBlink = millis();
+  if (nowBlink - lastIdleBlink >= IDLE_BLINK_MS) {
+    lastIdleBlink = nowBlink;
+    idlePixelOn = !idlePixelOn;
+    if (idlePixelOn) {
+      pixel.setPixelColor(0, pixel.ColorHSV(idleHue));
+      idleHue += 65536 / 12; // 12 steps around the wheel before it repeats
+    } else {
+      pixel.setPixelColor(0, 0);
+    }
+    pixel.show();
+  }
 
   float raw = analogRead(POT_PIN) / 4095.0f;
   smoothedPot += POT_SMOOTHING * (raw - smoothedPot);

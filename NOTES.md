@@ -12,30 +12,30 @@ https://claude.ai/code/artifact/2f8ae303-325a-4aa8-af59-80cae7dc3c63), for the
 An ESP32-S3 DevKitC-1 board (PlatformIO, Arduino framework) that blinks an LED, speaks "fire" through a buzzer, and arms itself when it hears a clap.
 
 - An LED blinks at a rate set by a potentiometer.
-- A second LED and a buzzer only activate while the system is "armed."
+- A buzzer only activates while the system is "armed."
 - Clapping near a microphone arms it. A push button disarms it - the button can no longer arm it, only turn it off.
 - While armed, the buzzer speaks the word "fire" (synthesized speech, played back as PWM audio) on every blink.
+- A status NeoPixel shows what the board is doing (see Status NeoPixel, below).
 
 The firmware lives in one file, `src/main.cpp`.
 
 ## Hardware & wiring
 
-**Parts:** ESP32-S3 DevKitC-1, 3 LEDs + 330Ω resistors, 10k potentiometer, 3 momentary push buttons, passive buzzer/piezo module (no onboard oscillator - it must be driven at an audio frequency, it can't just be switched on/off), electret mic + TL072 preamp (see [docs/preamp-and-clap-capture.md](docs/preamp-and-clap-capture.md) for that circuit).
+**Parts:** ESP32-S3 DevKitC-1, 1 plain LED + 330Ω resistor, 1 NeoPixel (RGB data order, not the usual GRB), 10k potentiometer, 3 momentary push buttons, passive buzzer/piezo module (no onboard oscillator - it must be driven at an audio frequency, it can't just be switched on/off), electret mic + TL072 preamp (see [docs/preamp-and-clap-capture.md](docs/preamp-and-clap-capture.md) for that circuit).
 
 | Pin | Connects to | Notes |
 | --- | --- | --- |
 | GPIO7 | LED 1 (blink) anode, via resistor to GND | Blinks at the pot's rate |
 | GPIO6 | Potentiometer wiper | Outer legs to 3.3V and GND (not 5V - ADC pin isn't 5V tolerant) |
 | GPIO5 | Arm/disarm button, other leg to GND | Uses the internal pull-up; disarms the system only - arming only comes from a detected clap. Also triggers a mic gain check (prints to serial) |
-| GPIO4 | LED 2 ("armed") anode, via resistor to GND | Lit while armed |
 | GPIO3 | Buzzer I/O pin | Driven as PWM audio (LEDC peripheral). Strapping pin - works fine as an output, but keep it in mind if boot problems ever show up |
 | GPIO8 | Mic preamp output, through the bias/clamp network | ADC1_CH7; raw waveform, sampled for the clap detector and the gain check |
 | GPIO15 | "Clap" capture button, other leg to GND | Uses the internal pull-up; saves a labeled clip over serial |
 | GPIO16 | "Not clap" capture button, other leg to GND | Uses the internal pull-up; saves a labeled clip over serial |
-| GPIO17 | Recording LED anode, via resistor to GND | Lit while a capture button's post-press window is recording |
+| GPIO17 | Status NeoPixel data in | Replaces the old separate "armed" LED (GPIO4, now free) and recording LED - see Status NeoPixel, below |
 | 3.3V / GND | Preamp supply (see docs/preamp-and-clap-capture.md for the actual rails it needs) | |
 
-GPIO15-17 are for the clap capture rig (see Clap capture rig, below) and aren't needed for normal arm/disarm operation.
+GPIO15-16 are for the clap capture rig (see Clap capture rig, below) and aren't needed for normal arm/disarm operation.
 
 ## Firmware behavior
 
@@ -43,7 +43,6 @@ GPIO15-17 are for the clap capture rig (see Clap capture rig, below) and aren't 
 
 - **Blink rate:** the pot value (smoothed with a one-pole filter) maps to a blink interval between 50ms (fast) and 1000ms (slow).
 - **Arming (`latched` flag):** starts `false`. A detected clap sets it `true`. The button can only set it back to `false` - it no longer toggles arming.
-- **LED 2:** simply mirrors the `latched` flag.
 - **Speech ("fire"):** on every blink-on, while armed, the buzzer plays a pre-recorded "fire" sample. Since the ESP32-S3 has no DAC, the sample is 8-bit PCM played back as PWM (a fast fixed carrier whose duty cycle follows the waveform), driven by a hardware timer interrupt so it doesn't block the rest of the loop.
 - **Generating the sample:** `tools/make_words.py` uses macOS's `say` + `afconvert` to synthesize a word, trims silence, boosts high frequencies (piezo buzzers reproduce highs much better than lows), and writes it into `src/words.h`. Re-run it with a different word list to change what's spoken.
 
@@ -68,6 +67,14 @@ This is a hand-tuned heuristic, not trained machine learning. It samples the mic
 
 **Future upgrade path:** true trained recognition of specific words or sounds (rejecting some, accepting others, the way a wake-word engine does) would need a digital I2S/PDM mic and a trained model - e.g. Edge Impulse or TensorFlow Lite Micro. That's a materially bigger project than this heuristic and hasn't been started.
 
+## Status NeoPixel
+
+One NeoPixel on GPIO17 (RGB data order, not the usual GRB - set via `NEO_RGB` in the `Adafruit_NeoPixel` constructor) replaces the old separate "armed" LED and recording LED. It no longer shows armed vs. disarmed - only what the board is actively doing:
+
+- **Red, solid:** running the mic gain check.
+- **Green, solid:** recording a clip capture rig sample ("clap" or "not clap").
+- **Otherwise (waiting):** blinks on/off every 250ms, stepping to the next rainbow hue each time it turns on - just a "the board is alive and not currently recording something" heartbeat.
+
 ## Mic gain check
 
 Before recording any clips, press the arm/disarm button (GPIO5) and make noise near the mic for the second that follows - it also disarms, which is a no-op if nothing's armed yet. The firmware samples for 1s, tracks the min/max raw ADC reading, and prints a verdict:
@@ -83,7 +90,7 @@ It also prints the raw min/max counts and their approximate voltage, so you can 
 
 Collects labeled audio clips over serial, to tune or train the detector offline instead of guessing thresholds from the live feature prints alone. See [docs/preamp-and-clap-capture.md](docs/preamp-and-clap-capture.md) for the design rationale (rolling pre-trigger buffer, why negatives matter, why claps are only a stepping stone toward recognizing smoke/CO sirens).
 
-- Press the "clap" button (GPIO15) or "not clap" button (GPIO16); the recording LED (GPIO17) lights while the post-press second is captured.
+- Press the "clap" button (GPIO15) or "not clap" button (GPIO16); the status NeoPixel turns solid green while the post-press second is captured.
 - Each clip streams over serial (one sample per line) as `CLIP label=... rate=16000 samples=...`, ending with `END`.
 - Run `tools/receive_clip.py` on your computer first (`pip3 install pyserial` if needed) - it listens on serial and saves each clip to `data/<label>/NNNN.wav`.
 
@@ -96,7 +103,7 @@ Collects labeled audio clips over serial, to tune or train the detector offline 
 
 | Item | Notes |
 | --- | --- |
-| Enclosure | Box/panel to mount the board, both LEDs, pot, button, buzzer, and mic with the mic's diaphragm exposed |
+| Enclosure | Box/panel to mount the board, the LED, NeoPixel, pot, buttons, buzzer, and mic with the mic's diaphragm exposed |
 | Panel layout | Where each control sits, labeling, any front-panel graphics |
 | Parts sourcing & cost | Confirm exact part numbers/suppliers for the pot, button, buzzer, and mic board; total BOM cost |
 | Power | USB power only, or add a battery + regulator for portable use |
