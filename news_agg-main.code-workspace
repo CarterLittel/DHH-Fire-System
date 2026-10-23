@@ -1,0 +1,16 @@
+{
+	"folders": [
+		{
+			"path": "../../../../Downloads/news_agg-main"
+		},
+		{
+			"name": "Griffin Electronics Workshop",
+			"path": "../Griffin Electronics Workshop"
+		},
+		{
+			"name": "ESP32-S3 Blink",
+			"path": "."
+		}
+	],
+	"settings": {}
+}

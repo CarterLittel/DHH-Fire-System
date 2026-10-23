@@ -80,23 +80,95 @@ unsigned long lastFeaturePrint = 0;
 int16_t preTriggerRing[CAPTURE_PRE_SAMPLES];
 uint32_t ringWriteIndex = 0; // next slot to write; also the oldest sample once the ring has filled
 
-// --- Status NeoPixel ------------------------------------------------------
-// One pixel, replacing the old plain "armed" LED (was GPIO4) and recording
-// LED (was also GPIO17, now shared with this). This module's data order is
-// RGB, not the usual NeoPixel GRB, hence NEO_RGB below.
+// --- Status NeoPixel ring -------------------------------------------------
+// 16-pixel ring on GPIO17, replacing the old plain "armed" LED (was GPIO4)
+// and recording LED (was also GPIO17). We were told this module's data
+// order is RGB rather than the usual NeoPixel GRB - but red and orange
+// patterns both showed up green, exactly what you'd see if it's actually
+// standard GRB after all, so it's set to NEO_GRB below. If colors still
+// look wrong, that's the first thing to re-check.
+// There are three reference-gathering buttons plus rest/startup, each with
+// its own pattern:
+//   - startup:              blue, counts up from LED 1 to LED 16 over ~1s
+//   - rest (waiting):       all 16 LEDs together, cycling through the rainbow
+//   - calibrating the gain: all green, then counts down LED 16 -> LED 1 over
+//                            the ~1s gain-check window
+//   - listening for claps:  all red, breathing (fades in and out) - the
+//                            capture rig's "clap" button; these are the
+//                            positive references, what the alarm should
+//                            trigger on
+//   - listening for ambient noise: all orange, breathing - the capture
+//                            rig's "not clap" button; the negative
+//                            references, what it should ignore
 #define NEOPIXEL_PIN 17
-#define IDLE_BLINK_MS 250 // on/off period while waiting; each "on" steps to the next rainbow hue
-Adafruit_NeoPixel pixel(1, NEOPIXEL_PIN, NEO_RGB + NEO_KHZ800);
+#define NEOPIXEL_COUNT 16
+Adafruit_NeoPixel pixel(NEOPIXEL_COUNT, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800);
 
+#define IDLE_STEP_MS 30               // how often the rest-mode color advances
+#define IDLE_HUE_STEP (65536 / 200)   // ~200 steps per lap -> ~6s per full rainbow
 uint16_t idleHue = 0;
-bool idlePixelOn = false;
-unsigned long lastIdleBlink = 0;
+unsigned long lastIdleStep = 0;
 
-void setPixelIdle() { // call once right before returning to the waiting state
-  idlePixelOn = false;
-  lastIdleBlink = millis();
-  pixel.setPixelColor(0, 0);
+// Non-blocking; call every loop() iteration. Only actually redraws every
+// IDLE_STEP_MS, so it's cheap to call unconditionally.
+void updateRestRing() {
+  unsigned long now = millis();
+  if (now - lastIdleStep < IDLE_STEP_MS) return;
+  lastIdleStep = now;
+  uint32_t color = pixel.ColorHSV(idleHue);
+  for (int i = 0; i < NEOPIXEL_COUNT; i++) pixel.setPixelColor(i, color);
   pixel.show();
+  idleHue += IDLE_HUE_STEP;
+}
+
+// Lights the whole ring green; call once right before the gain check's ~1s
+// measurement window starts.
+void beginGainCheckRing() {
+  for (int i = 0; i < NEOPIXEL_COUNT; i++) pixel.setPixelColor(i, pixel.Color(0, 255, 0));
+  pixel.show();
+}
+
+// Call on every sample during the gain check's measurement window, with the
+// sample index and the window's total sample count. Counts the ring down
+// from LED 16 to LED 1 over that span; lastLitCount carries state between
+// calls so it only redraws when a LED actually needs to change (16 redraws
+// total, not one per sample - calling pixel.show() on every sample would be
+// far too slow for the mic sampling loop's timing).
+void updateGainCheckRing(uint32_t sampleIndex, uint32_t totalSamples, uint32_t &lastLitCount) {
+  uint32_t litCount = NEOPIXEL_COUNT - (sampleIndex * NEOPIXEL_COUNT) / totalSamples;
+  if (litCount == lastLitCount) return;
+  lastLitCount = litCount;
+  for (int i = 0; i < NEOPIXEL_COUNT; i++) {
+    pixel.setPixelColor(i, i < (int)litCount ? pixel.Color(0, 255, 0) : 0);
+  }
+  pixel.show();
+}
+
+// Call periodically during a reference-capture window (clap or ambient
+// noise), with the sample index (used only to throttle how often it
+// redraws), how long the window has been running, and the color to breathe
+// in (red for claps, orange for ambient noise - see performClipCapture()).
+#define BREATHING_FADE_PERIOD_MS 500   // one dim -> bright -> dim cycle
+#define BREATHING_REDRAW_EVERY_N_SAMPLES 200 // ~12.5ms at 16kHz - smooth, not too slow
+void updateBreathingRing(uint32_t sampleIndex, unsigned long elapsedMs, uint8_t peakR, uint8_t peakG, uint8_t peakB) {
+  if (sampleIndex % BREATHING_REDRAW_EVERY_N_SAMPLES != 0) return;
+  float phase = (elapsedMs % BREATHING_FADE_PERIOD_MS) / (float)BREATHING_FADE_PERIOD_MS;
+  float level = (sinf(phase * 2.0f * PI) + 1.0f) / 2.0f; // 0..1
+  uint32_t color = pixel.Color((uint8_t)(level * peakR), (uint8_t)(level * peakG), (uint8_t)(level * peakB));
+  for (int i = 0; i < NEOPIXEL_COUNT; i++) pixel.setPixelColor(i, color);
+  pixel.show();
+}
+
+// Blocking; call once at the end of setup(). Counts the ring up from LED 1
+// to LED 16 in blue, taking about a second - nothing else needs to run yet,
+// so blocking here is fine.
+void playStartupAnimation() {
+  const unsigned long stepMs = 1000 / NEOPIXEL_COUNT;
+  for (int i = 0; i < NEOPIXEL_COUNT; i++) {
+    pixel.setPixelColor(i, pixel.Color(0, 0, 255));
+    pixel.show();
+    delay(stepMs);
+  }
 }
 
 // --- Mic gain check ------------------------------------------------------
@@ -243,8 +315,7 @@ bool captureAndCheckForClap() {
 // - one sample per line, plain decimal, so tools/receive_clip.py can read it
 // with nothing fancier than readline(). Blocks for about CAPTURE_POST_MS.
 void performClipCapture(const char *label) {
-  pixel.setPixelColor(0, pixel.Color(0, 255, 0)); // green: recording a test sound
-  pixel.show();
+  bool isClap = strcmp(label, "clap") == 0; // "not_clap" breathes orange instead of red
 
   uint32_t totalSamples = CAPTURE_PRE_SAMPLES + CAPTURE_POST_SAMPLES;
   Serial.printf("CLIP label=%s rate=%d samples=%u\n", label, FFT_SAMPLE_RATE, totalSamples);
@@ -255,6 +326,7 @@ void performClipCapture(const char *label) {
     Serial.println(preTriggerRing[idx]);
   }
 
+  unsigned long captureStartMs = millis();
   const uint32_t sampleIntervalUs = 1000000UL / FFT_SAMPLE_RATE;
   uint32_t nextSampleTime = micros();
   for (uint32_t i = 0; i < CAPTURE_POST_SAMPLES; i++) {
@@ -262,21 +334,22 @@ void performClipCapture(const char *label) {
     int raw = sampleMic();
     nextSampleTime += sampleIntervalUs;
     Serial.println((int16_t)constrain((raw - 2048) * 16, -32768, 32767));
+    if (isClap) updateBreathingRing(i, millis() - captureStartMs, 255, 0, 0);     // red: listening for claps (positive reference)
+    else updateBreathingRing(i, millis() - captureStartMs, 255, 110, 0);          // orange: listening for ambient noise (negative reference)
   }
 
   Serial.println("END");
-  setPixelIdle();
 }
 
 // Samples for GAIN_CHECK_MS, tracking the raw min/max, and prints a verdict
 // on whether the preamp's gain needs to go up or down. Blocks for about
 // GAIN_CHECK_MS while it samples.
 void performGainCheck() {
-  pixel.setPixelColor(0, pixel.Color(255, 0, 0)); // red: recording the gain check
-  pixel.show();
+  beginGainCheckRing();
   Serial.println("Gain check: make noise near the mic for the next 1s...");
 
   int peakMin = ADC_MAX_COUNT, peakMax = 0;
+  uint32_t lastLitCount = NEOPIXEL_COUNT;
   const uint32_t sampleIntervalUs = 1000000UL / FFT_SAMPLE_RATE;
   uint32_t nextSampleTime = micros();
   for (uint32_t i = 0; i < GAIN_CHECK_SAMPLES; i++) {
@@ -285,6 +358,7 @@ void performGainCheck() {
     if (raw < peakMin) peakMin = raw;
     if (raw > peakMax) peakMax = raw;
     nextSampleTime += sampleIntervalUs;
+    updateGainCheckRing(i, GAIN_CHECK_SAMPLES, lastLitCount);
   }
 
   int swing = peakMax - peakMin;
@@ -301,8 +375,6 @@ void performGainCheck() {
   } else {
     Serial.println("  Gain looks good");
   }
-
-  setPixelIdle();
 }
 
 void setup() {
@@ -313,7 +385,6 @@ void setup() {
   pinMode(CAPTURE_NOTCLAP_BUTTON_PIN, INPUT_PULLUP);
 
   pixel.begin();
-  setPixelIdle();
 
   ledcSetup(BUZZER_LEDC_CH, BUZZER_PWM_HZ, BUZZER_PWM_BITS);
   ledcAttachPin(BUZZER_PIN, BUZZER_LEDC_CH);
@@ -326,6 +397,8 @@ void setup() {
   analogReadResolution(12);
   analogSetPinAttenuation(MIC_PIN, ADC_11db); // ~0-3.1V range, most linear 0.15-2.5V
   smoothedPot = analogRead(POT_PIN) / 4095.0f;
+
+  playStartupAnimation();
 }
 
 void loop() {
@@ -345,21 +418,10 @@ void loop() {
 
   if (!latched) wordPlaying = false; // disarming cuts the speech
 
-  // Waiting-state indicator: blink on/off every IDLE_BLINK_MS, stepping to the
-  // next rainbow hue each time it turns on. No longer shows armed vs.
-  // disarmed - just "board is alive and not currently recording something."
-  unsigned long nowBlink = millis();
-  if (nowBlink - lastIdleBlink >= IDLE_BLINK_MS) {
-    lastIdleBlink = nowBlink;
-    idlePixelOn = !idlePixelOn;
-    if (idlePixelOn) {
-      pixel.setPixelColor(0, pixel.ColorHSV(idleHue));
-      idleHue += 65536 / 12; // 12 steps around the wheel before it repeats
-    } else {
-      pixel.setPixelColor(0, 0);
-    }
-    pixel.show();
-  }
+  // Rest-mode indicator: the whole ring cycling through the rainbow. No
+  // longer shows armed vs. disarmed - just "board is alive and not
+  // currently measuring something."
+  updateRestRing();
 
   float raw = analogRead(POT_PIN) / 4095.0f;
   smoothedPot += POT_SMOOTHING * (raw - smoothedPot);
