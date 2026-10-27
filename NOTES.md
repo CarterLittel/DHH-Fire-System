@@ -5,7 +5,9 @@ https://claude.ai/code/artifact/2f8ae303-325a-4aa8-af59-80cae7dc3c63), for the
 "DHH Fire Alarm" GitHub-connected project to reference alongside the code.
 
 > Mic preamp, ADC biasing and the clap capture rig are documented in
-> [docs/preamp-and-clap-capture.md](docs/preamp-and-clap-capture.md).
+> [docs/preamp-and-clap-capture.md](docs/preamp-and-clap-capture.md). The
+> ESP-NOW link to satellite units (e.g. a bed shaker) is documented in
+> [docs/esp-now-protocol.md](docs/esp-now-protocol.md).
 
 ## Overview
 
@@ -16,6 +18,7 @@ An ESP32-S3 DevKitC-1 board (PlatformIO, Arduino framework) that blinks an LED, 
 - Clapping near a microphone arms it. A push button disarms it - the button can no longer arm it, only turn it off.
 - While armed, the buzzer speaks the word "fire" (synthesized speech, played back as PWM audio) on every blink.
 - A status NeoPixel shows what the board is doing (see Status NeoPixel, below).
+- Whenever armed/disarmed state changes, it broadcasts that over ESP-NOW to any satellite unit listening (e.g. a bed shaker) - see [docs/esp-now-protocol.md](docs/esp-now-protocol.md).
 
 The firmware lives in one file, `src/main.cpp`.
 

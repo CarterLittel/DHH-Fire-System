@@ -1,6 +1,9 @@
 #include <Arduino.h>
 #include <arduinoFFT.h>
 #include <Adafruit_NeoPixel.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <esp_now.h>
 #include "words.h"
 
 #define LED_PIN 7
@@ -79,6 +82,86 @@ unsigned long lastFeaturePrint = 0;
 
 int16_t preTriggerRing[CAPTURE_PRE_SAMPLES];
 uint32_t ringWriteIndex = 0; // next slot to write; also the oldest sample once the ring has filled
+
+// The clap detector turns this on; the arm button is now only how you turn it
+// back off, not how you start it.
+bool latched = false;
+
+// --- ESP-NOW mesh link -----------------------------------------------------
+// Broadcasts the alarm state to satellite units (e.g. a bed shaker) over
+// ESP-NOW. This is just the sending side - the satellite's receiving
+// firmware is written separately, against the protocol documented in
+// docs/esp-now-protocol.md. Keep that doc and this section in sync.
+//
+// No router/AP involved yet: both ends just fix on the same WiFi channel.
+// Once this moves onto real WiFi (per the README's eventual design, where
+// ESP-NOW follows the router's channel), this will need to read the
+// connected channel instead of hardcoding one.
+#define ESPNOW_WIFI_CHANNEL 1
+#define ESPNOW_RESEND_INTERVAL_MS 1000 // while armed, resend periodically in case a packet drops
+
+uint8_t espNowBroadcastAddress[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+// Every field is a uint8_t on purpose - plain bytes, no padding or endianness
+// to worry about between different ESP32 variants (see docs/esp-now-protocol.md).
+typedef struct {
+  uint8_t msgType;   // ESPNOW_MSG_ALARM_STATE for now; room for other message types later
+  uint8_t triggered; // 1 = alarm active (shake/alert), 0 = cleared
+} AlarmStateMessage;
+
+#define ESPNOW_MSG_ALARM_STATE 1
+
+bool lastSentTriggered = false;
+bool espNowSentOnce = false;
+unsigned long lastEspNowSend = 0;
+
+void onEspNowSent(const uint8_t *mac, esp_now_send_status_t status) {
+  Serial.printf("ESP-NOW send -> %s\n", status == ESP_NOW_SEND_SUCCESS ? "ok" : "FAILED (no peer in range?)");
+}
+
+void setupEspNow() {
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(); // STA mode is required for ESP-NOW, but don't actually join an AP
+
+  // Fix the channel without an AP connection (the usual ESP-NOW trick).
+  esp_wifi_set_promiscuous(true);
+  esp_wifi_set_channel(ESPNOW_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_promiscuous(false);
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW init failed");
+    return;
+  }
+  esp_now_register_send_cb(onEspNowSent);
+
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, espNowBroadcastAddress, 6);
+  peer.channel = ESPNOW_WIFI_CHANNEL;
+  peer.encrypt = false;
+  if (esp_now_add_peer(&peer) != ESP_OK) {
+    Serial.println("ESP-NOW: failed to add broadcast peer");
+  }
+}
+
+void sendAlarmState(bool triggered) {
+  AlarmStateMessage msg = {ESPNOW_MSG_ALARM_STATE, (uint8_t)(triggered ? 1 : 0)};
+  esp_now_send(espNowBroadcastAddress, (uint8_t *)&msg, sizeof(msg));
+  lastSentTriggered = triggered;
+  espNowSentOnce = true;
+  lastEspNowSend = millis();
+}
+
+// Call every loop() iteration. Sends immediately on a state change, and
+// keeps resending while armed so a dropped packet doesn't leave the
+// satellite stuck - a missed "stop" is much less of a problem than a
+// missed "start", so there's no periodic resend while disarmed.
+void updateEspNowAlarmState() {
+  if (!espNowSentOnce || latched != lastSentTriggered) {
+    sendAlarmState(latched);
+  } else if (latched && millis() - lastEspNowSend >= ESPNOW_RESEND_INTERVAL_MS) {
+    sendAlarmState(true);
+  }
+}
 
 // --- Status NeoPixel ring -------------------------------------------------
 // 16-pixel ring on GPIO17, replacing the old plain "armed" LED (was GPIO4)
@@ -197,10 +280,6 @@ volatile const uint8_t *wordData = nullptr;
 volatile uint32_t wordLength = 0;
 volatile uint32_t wordPos = 0;
 int nextWord = 0;                  // which word the next blink says
-
-// The clap detector turns this on; the arm button is now only how you turn it
-// back off, not how you start it.
-bool latched = false;
 
 // Debounces one momentary button and reports the press edge (HIGH -> LOW)
 // exactly once per press, however long it's held.
@@ -398,6 +477,7 @@ void setup() {
   analogSetPinAttenuation(MIC_PIN, ADC_11db); // ~0-3.1V range, most linear 0.15-2.5V
   smoothedPot = analogRead(POT_PIN) / 4095.0f;
 
+  setupEspNow();
   playStartupAnimation();
 }
 
@@ -417,6 +497,8 @@ void loop() {
   if (captureAndCheckForClap()) latched = true;
 
   if (!latched) wordPlaying = false; // disarming cuts the speech
+
+  updateEspNowAlarmState();
 
   // Rest-mode indicator: the whole ring cycling through the rainbow. No
   // longer shows armed vs. disarmed - just "board is alive and not
