@@ -261,6 +261,31 @@ void playStartupAnimation() {
   }
 }
 
+// Alarm state (latched == true): the whole ring blinks red. Non-blocking;
+// call every loop() iteration while latched.
+#define ALARM_BLINK_MS 300
+bool alarmPixelOn = false;
+unsigned long lastAlarmBlink = 0;
+
+void updateAlarmRing() {
+  unsigned long now = millis();
+  if (now - lastAlarmBlink < ALARM_BLINK_MS) return;
+  lastAlarmBlink = now;
+  alarmPixelOn = !alarmPixelOn;
+  uint32_t color = alarmPixelOn ? pixel.Color(255, 0, 0) : 0;
+  for (int i = 0; i < NEOPIXEL_COUNT; i++) pixel.setPixelColor(i, color);
+  pixel.show();
+}
+
+// Call once right when entering alarm state, so the ring reacts instantly
+// instead of waiting up to ALARM_BLINK_MS for the next updateAlarmRing() tick.
+void beginAlarmRing() {
+  alarmPixelOn = true;
+  lastAlarmBlink = millis();
+  for (int i = 0; i < NEOPIXEL_COUNT; i++) pixel.setPixelColor(i, pixel.Color(255, 0, 0));
+  pixel.show();
+}
+
 // --- Mic gain check ------------------------------------------------------
 // Run this before recording anything: it tells you whether to turn the
 // preamp's gain up or down, instead of guessing from the clap-detector's
@@ -489,17 +514,24 @@ void setup() {
 }
 
 void loop() {
-  // The arm button can only disarm - only a detected clap arms it. It also
-  // runs the mic gain check, which is a no-op for arming either way.
+  // --- TEMPORARY: manual alarm/off test wiring ---------------------------
+  // Button 1 (normally gain check) now arms the alarm after a 3s delay.
+  // Button 3 (normally "clap" reference capture) now just turns it off.
+  // Their real behavior (performGainCheck(), performClipCapture("clap"))
+  // is untouched below - swap these two blocks back to restore it.
   if (armButton.pressedEdge(BUTTON_PIN)) {
-    latched = false;
-    performGainCheck();
+    Serial.println("TEST: alarm triggering in 3s...");
+    delay(3000);
+    latched = true;
+    beginAlarmRing();
+    Serial.println("TEST: alarm ON");
   }
-
-  // Clip capture takes priority over a blink/detection cycle so the recorded
-  // audio starts right at the button press, not up to 16ms late.
-  if (clapButton.pressedEdge(CAPTURE_CLAP_BUTTON_PIN)) performClipCapture("clap");
+  if (clapButton.pressedEdge(CAPTURE_CLAP_BUTTON_PIN)) {
+    latched = false;
+    Serial.println("TEST: alarm OFF");
+  }
   if (notClapButton.pressedEdge(CAPTURE_NOTCLAP_BUTTON_PIN)) performClipCapture("not_clap");
+  // --- end temporary test wiring -----------------------------------------
 
   if (captureAndCheckForClap()) latched = true;
 
@@ -507,10 +539,11 @@ void loop() {
 
   updateEspNowAlarmState();
 
-  // Rest-mode indicator: the whole ring cycling through the rainbow. No
-  // longer shows armed vs. disarmed - just "board is alive and not
-  // currently measuring something."
-  updateRestRing();
+  // Alarm state: the whole ring blinks red. Otherwise, the rest-mode
+  // rainbow cycle - just "board is alive and not currently measuring
+  // something," not specifically armed vs. disarmed.
+  if (latched) updateAlarmRing();
+  else updateRestRing();
 
   float raw = analogRead(POT_PIN) / 4095.0f;
   smoothedPot += POT_SMOOTHING * (raw - smoothedPot);
