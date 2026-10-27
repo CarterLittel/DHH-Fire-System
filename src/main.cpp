@@ -87,6 +87,13 @@ uint32_t ringWriteIndex = 0; // next slot to write; also the oldest sample once 
 // back off, not how you start it.
 bool latched = false;
 
+// TEMPORARY test wiring (see loop()): non-blocking 3s countdown between
+// pressing button 1 and the alarm actually triggering, so the rest-mode
+// rainbow keeps animating during the wait instead of freezing.
+bool alarmPending = false;
+unsigned long alarmPendingStart = 0;
+#define ALARM_PENDING_MS 3000
+
 // --- ESP-NOW broadcast link ------------------------------------------------
 // Broadcasts the alarm state to satellite units (e.g. a bed shaker) over
 // ESP-NOW. This is just the sending side - the satellite's receiving
@@ -515,25 +522,41 @@ void setup() {
 
 void loop() {
   // --- TEMPORARY: manual alarm/off test wiring ---------------------------
-  // Button 1 (normally gain check) now arms the alarm after a 3s delay.
-  // Button 3 (normally "clap" reference capture) now just turns it off.
-  // Their real behavior (performGainCheck(), performClipCapture("clap"))
-  // is untouched below - swap these two blocks back to restore it.
-  if (armButton.pressedEdge(BUTTON_PIN)) {
+  // Button 1 (normally gain check) now arms the alarm after a non-blocking
+  // 3s countdown - the rest-mode rainbow keeps animating during the wait,
+  // since nothing here blocks loop(). Button 3 (normally "clap" reference
+  // capture) now just turns it off. Their real behavior (performGainCheck(),
+  // performClipCapture("clap")) is untouched below - swap these blocks back
+  // to restore it.
+  if (armButton.pressedEdge(BUTTON_PIN) && !latched) {
     Serial.println("TEST: alarm triggering in 3s...");
-    delay(3000);
+    alarmPending = true;
+    alarmPendingStart = millis();
+  }
+  if (alarmPending && millis() - alarmPendingStart >= ALARM_PENDING_MS) {
+    alarmPending = false;
     latched = true;
     beginAlarmRing();
     Serial.println("TEST: alarm ON");
   }
   if (clapButton.pressedEdge(CAPTURE_CLAP_BUTTON_PIN)) {
+    alarmPending = false; // cancel a pending countdown too, not just an active alarm
     latched = false;
     Serial.println("TEST: alarm OFF");
   }
   if (notClapButton.pressedEdge(CAPTURE_NOTCLAP_BUTTON_PIN)) performClipCapture("not_clap");
   // --- end temporary test wiring -----------------------------------------
 
-  if (captureAndCheckForClap()) latched = true;
+  // TEMPORARY: the real clap detector's thresholds haven't been retuned
+  // since the TL072 preamp went in (ambient energy alone was already
+  // hundreds of millions, way above ENERGY_MIN_THRESHOLD=3000 - see
+  // docs/preamp-and-clap-capture.md), so it's very likely flagging ordinary
+  // room noise as a clap on every loop. That would re-set latched = true
+  // the instant the test "off" button clears it, making the alarm ring
+  // look stuck on. Still runs and prints for later tuning, just doesn't
+  // drive latched while testing the manual buttons above - restore the
+  // `if (...) latched = true;` once the thresholds are retuned.
+  captureAndCheckForClap();
 
   if (!latched) wordPlaying = false; // disarming cuts the speech
 
