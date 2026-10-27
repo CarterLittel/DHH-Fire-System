@@ -129,8 +129,30 @@ bool lastSentTriggered = false;
 bool espNowSentOnce = false;
 unsigned long lastEspNowSend = 0;
 
+// Set from onEspNowRecv() (a different task than loop() - see below) and
+// read/cleared in loop(). volatile because it's written from that other
+// task; plain bools are fine here (same pattern as wordPlaying/buzzerHot
+// above for the timer ISR), no mutex needed for a single flag + value.
+volatile bool hasPendingRemoteUpdate = false;
+volatile bool pendingRemoteLatched = false;
+
 void onEspNowSent(const uint8_t *mac, esp_now_send_status_t status) {
   Serial.printf("ESP-NOW send -> %s\n", status == ESP_NOW_SEND_SUCCESS ? "ok" : "FAILED (no peer in range?)");
+}
+
+// Runs on the WiFi/event task, NOT the loop() task - so it must not touch
+// the NeoPixel driver directly (pixel.show() isn't safe to call from two
+// different tasks at once). It just records what arrived; loop() picks it
+// up and does the actual work. Any satellite that also has an "off" (or
+// "on") button should broadcast this same message when pressed, so either
+// board's button can bring the other back to its matching state.
+void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
+  if (len < (int)sizeof(AlarmStateMessage)) return;
+  AlarmStateMessage msg;
+  memcpy(&msg, data, sizeof(msg));
+  if (msg.msgType != ESPNOW_MSG_ALARM_STATE) return;
+  pendingRemoteLatched = msg.triggered != 0;
+  hasPendingRemoteUpdate = true;
 }
 
 void setupEspNow() {
@@ -147,6 +169,7 @@ void setupEspNow() {
     return;
   }
   esp_now_register_send_cb(onEspNowSent);
+  esp_now_register_recv_cb(onEspNowRecv);
 
   esp_now_peer_info_t peer = {};
   memcpy(peer.peer_addr, espNowBroadcastAddress, 6);
@@ -546,6 +569,18 @@ void loop() {
   }
   if (notClapButton.pressedEdge(CAPTURE_NOTCLAP_BUTTON_PIN)) performClipCapture("not_clap");
   // --- end temporary test wiring -----------------------------------------
+
+  // Not temporary: a satellite's own on/off button should be able to bring
+  // this board back in sync too, not just the other way around.
+  if (hasPendingRemoteUpdate) {
+    hasPendingRemoteUpdate = false;
+    alarmPending = false; // a remote update always overrides a local countdown
+    if (pendingRemoteLatched != latched) {
+      latched = pendingRemoteLatched;
+      Serial.printf("ESP-NOW recv -> remote set alarm %s\n", latched ? "ON" : "OFF");
+      if (latched) beginAlarmRing();
+    }
+  }
 
   // TEMPORARY: the real clap detector's thresholds haven't been retuned
   // since the TL072 preamp went in (ambient energy alone was already
