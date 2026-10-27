@@ -87,11 +87,18 @@ uint32_t ringWriteIndex = 0; // next slot to write; also the oldest sample once 
 // back off, not how you start it.
 bool latched = false;
 
-// --- ESP-NOW mesh link -----------------------------------------------------
+// --- ESP-NOW broadcast link ------------------------------------------------
 // Broadcasts the alarm state to satellite units (e.g. a bed shaker) over
 // ESP-NOW. This is just the sending side - the satellite's receiving
 // firmware is written separately, against the protocol documented in
 // docs/esp-now-protocol.md. Keep that doc and this section in sync.
+//
+// This is a direct broadcast, NOT a multi-hop mesh: anything in direct
+// radio range on the same channel hears it, but nothing relays it further.
+// Fine for one main unit and nearby satellites; once satellites are spread
+// out enough that some are out of the main unit's direct range, reaching
+// them needs real relaying (each node forwarding what it hears, with a
+// sequence number or TTL to stop messages looping forever) - not built yet.
 //
 // No router/AP involved yet: both ends just fix on the same WiFi channel.
 // Once this moves onto real WiFi (per the README's eventual design, where

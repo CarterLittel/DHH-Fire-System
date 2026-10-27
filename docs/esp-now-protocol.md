@@ -6,6 +6,15 @@ anything back. This doc is the contract for anyone writing a receiver
 (the Feather's firmware, written separately) - keep it in sync with
 `src/main.cpp` if the sending side changes.
 
+**This is a direct broadcast, not a multi-hop mesh.** A satellite only
+hears the main unit if it's in direct radio range on the same channel -
+nothing relays or forwards messages on to satellites further away. That's
+fine for the current scope (one main unit, nearby satellites). Real
+multi-hop relaying - each node forwarding what it hears, with a sequence
+number or TTL so messages don't loop forever - is a real feature to add
+later if satellites end up spread out enough to need it, not something
+either end does today.
+
 ## Link setup
 
 - **No router/AP.** Both ends call `WiFi.mode(WIFI_STA)` and stay
