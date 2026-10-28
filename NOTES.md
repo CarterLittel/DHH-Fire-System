@@ -7,7 +7,9 @@ https://claude.ai/code/artifact/2f8ae303-325a-4aa8-af59-80cae7dc3c63), for the
 > Mic preamp, ADC biasing and the clap capture rig are documented in
 > [docs/preamp-and-clap-capture.md](docs/preamp-and-clap-capture.md). The
 > ESP-NOW link to satellite units (e.g. a bed shaker) is documented in
-> [docs/esp-now-protocol.md](docs/esp-now-protocol.md).
+> [docs/esp-now-protocol.md](docs/esp-now-protocol.md). The plan for recognizing
+> smoke/CO alarms (rules vs ML, Feather V2 budget, I2S mic) is in
+> [docs/alarm-recognition.md](docs/alarm-recognition.md).
 
 ## Overview
 
