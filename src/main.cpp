@@ -536,15 +536,15 @@ void setup() {
 }
 
 void loop() {
-  // Two buttons: button 1 arms (starts listening for a clap); button 3
-  // disarms (stops listening, and silences an active alarm). The capture
-  // rig's "not clap" button isn't wired to anything right now - button 2
-  // is unused for this test, though performClipCapture() itself still
-  // works if called.
+  // Three buttons: button 1 arms (starts listening for a clap); button 2
+  // records a labeled "not clap" reference clip (ambient noise / stuff to
+  // ignore); button 3 disarms (stops listening, and silences an active
+  // alarm).
   if (armButton.pressedEdge(BUTTON_PIN)) {
     listening = true;
     Serial.println("Listening for a clap...");
   }
+  if (notClapButton.pressedEdge(CAPTURE_NOTCLAP_BUTTON_PIN)) performClipCapture("not_clap");
   if (clapButton.pressedEdge(CAPTURE_CLAP_BUTTON_PIN)) {
     listening = false;
     latched = false;
