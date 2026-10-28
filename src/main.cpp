@@ -228,17 +228,27 @@ void updateEspNowAlarmState() {
 Adafruit_NeoPixel pixel(NEOPIXEL_COUNT, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800);
 
 #define IDLE_STEP_MS 30               // how often the rest-mode color advances
-// Skips a ~40-degree margin around red on both ends of the hue wheel, so the
-// rest-mode rainbow never shows anything reddish enough to be mistaken for
-// the alarm's solid red blink.
-#define IDLE_HUE_MIN  7282             // ~40 degrees
-#define IDLE_HUE_SPAN 50972            // leaves out ~40 degrees on each side (80 total)
-#define IDLE_HUE_STEP (IDLE_HUE_SPAN / 160) // ~160 steps per lap -> ~5s per full cycle
-// Stays within [0, IDLE_HUE_SPAN) - wrapped explicitly below, not via
-// uint16_t's own overflow at 65536, which doesn't divide evenly into
-// IDLE_HUE_SPAN and caused a visible glitch (a short second pass back
-// through orange/yellow/green) once per lap.
-uint16_t idleHue = 0;
+// A plain linear hue sweep looks uneven on these LEDs, even with gamma
+// correction: in the RGB hexcone math, red stays maxed while another
+// channel ramps across a wide stretch (red->yellow and violet->red both
+// do this), so red/orange/green visually dominate while blue/violet flash
+// past. Instead of stepping hue at a constant rate, step through named
+// waypoints with an assigned relative WEIGHT each - how long to spend
+// travelling from the previous waypoint to this one. Deliberately
+// under-weighted here: orange/yellow/green (so they go by quickly);
+// over-weighted: cyan/blue/violet (so they get real presence). The first
+// and last points also double as the ~40-degree margins that keep the
+// cycle away from anything reddish enough to be mistaken for the alarm's
+// solid red blink. Tune RAINBOW_WEIGHT by eye if the balance still looks off.
+#define RAINBOW_POINTS 7
+const uint16_t RAINBOW_HUE[RAINBOW_POINTS] =
+    {7282, 10922, 21845, 32768, 43690, 54613, 58253}; // orange,yellow,green,cyan,blue,violet,near-red
+const float RAINBOW_WEIGHT[RAINBOW_POINTS - 1] =
+    {0.5f, 0.5f, 1.5f, 2.0f, 2.0f, 0.5f}; // weight to travel point[i] -> point[i+1]
+#define RAINBOW_TOTAL_WEIGHT 7.0f         // must equal the sum of RAINBOW_WEIGHT - kept in sync by hand
+#define IDLE_CYCLE_SPEED 0.035f           // total-weight units per tick -> ~6s per full lap
+
+float idleCyclePos = 0.0f; // 0..RAINBOW_TOTAL_WEIGHT, wraps
 unsigned long lastIdleStep = 0;
 
 // Non-blocking; call every loop() iteration. Only actually redraws every
@@ -247,15 +257,25 @@ void updateRestRing() {
   unsigned long now = millis();
   if (now - lastIdleStep < IDLE_STEP_MS) return;
   lastIdleStep = now;
-  uint16_t hue = IDLE_HUE_MIN + idleHue;
-  // Raw HSV->RGB on these LEDs isn't perceptually even - red/green render
-  // disproportionately bright and seem to linger, blue/violet render dim
-  // and flash past. gamma32() corrects for that (the standard NeoPixel fix).
+
+  int seg = 0;
+  float pos = idleCyclePos;
+  while (seg < RAINBOW_POINTS - 2 && pos >= RAINBOW_WEIGHT[seg]) {
+    pos -= RAINBOW_WEIGHT[seg];
+    seg++;
+  }
+  float frac = pos / RAINBOW_WEIGHT[seg];
+  uint16_t hue = RAINBOW_HUE[seg] + (uint16_t)(frac * (RAINBOW_HUE[seg + 1] - RAINBOW_HUE[seg]));
+
+  // Raw HSV->RGB on these LEDs isn't perceptually even either - red/green
+  // render disproportionately bright, blue/violet render dim. gamma32()
+  // corrects for that (the standard NeoPixel fix).
   uint32_t color = pixel.gamma32(pixel.ColorHSV(hue));
   for (int i = 0; i < NEOPIXEL_COUNT; i++) pixel.setPixelColor(i, color);
   pixel.show();
-  idleHue += IDLE_HUE_STEP;
-  if (idleHue >= IDLE_HUE_SPAN) idleHue -= IDLE_HUE_SPAN;
+
+  idleCyclePos += IDLE_CYCLE_SPEED;
+  if (idleCyclePos >= RAINBOW_TOTAL_WEIGHT) idleCyclePos -= RAINBOW_TOTAL_WEIGHT;
 }
 
 // Call periodically during a reference-capture window (clap or ambient
