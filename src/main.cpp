@@ -4,6 +4,7 @@
 #include <WiFi.h>
 #include <esp_wifi.h>
 #include <esp_now.h>
+#include <driver/i2s.h>
 #include "words.h"
 
 #define LED_PIN 7
@@ -14,10 +15,18 @@
 // Strapping pin (sets the boot mode) - works fine as an output, but keep it
 // in mind if boot problems ever show up (see docs/preamp-and-clap-capture.md).
 #define BUZZER_PIN 3 // passive buzzer module I/O pin, driven by LEDC PWM
-// Mic signal now comes through the TL072 preamp, not the HW-485 breakout's
-// AOUT pin directly - see docs/preamp-and-clap-capture.md for the bias/clamp
-// circuit between the preamp and this pin.
-#define MIC_PIN 8 // ADC1_CH7
+// I2S MEMS mic (Adafruit SPH0645), replacing the old TL072-preamp analog
+// mic entirely - no more gain to adjust, no ADC pin, no bias/clamp network
+// (see docs/preamp-and-clap-capture.md for that retired circuit). SEL is
+// left unconnected - the Adafruit breakout (unlike some bare/clone SPH0645
+// modules) has an onboard pull-down on SEL, defaulting to left channel,
+// matching I2S_CHANNEL_FMT_ONLY_LEFT in setupI2sMic(). If the mic sanity
+// check at boot comes back silent/near-zero even while talking at it,
+// try I2S_CHANNEL_FMT_ONLY_RIGHT there first.
+#define I2S_MIC_PORT  I2S_NUM_0
+#define I2S_BCLK_PIN  14
+#define I2S_LRCL_PIN  12 // aka WS/FS
+#define I2S_DOUT_PIN  13 // mic's DOUT -> this pin
 
 // The S3 has no DAC, so the spoken words are played as PWM: a fixed fast carrier
 // whose duty cycle follows the waveform, updated at WORD_SAMPLE_RATE by a timer.
@@ -83,16 +92,12 @@ unsigned long lastFeaturePrint = 0;
 int16_t preTriggerRing[CAPTURE_PRE_SAMPLES];
 uint32_t ringWriteIndex = 0; // next slot to write; also the oldest sample once the ring has filled
 
-// The clap detector turns this on; the arm button is now only how you turn it
-// back off, not how you start it.
+// latched = alarm actually active (red blink, buzzer, ESP-NOW broadcast).
+// listening = armed and watching for a clap, but hasn't heard one yet.
+// Button 1 enables listening; the clap detector is what sets latched once
+// it actually hears one; the disarm button clears both back to idle.
 bool latched = false;
-
-// TEMPORARY test wiring (see loop()): non-blocking 3s countdown between
-// pressing button 1 and the alarm actually triggering, so the rest-mode
-// rainbow keeps animating during the wait instead of freezing.
-bool alarmPending = false;
-unsigned long alarmPendingStart = 0;
-#define ALARM_PENDING_MS 3000
+bool listening = false;
 
 // --- ESP-NOW broadcast link ------------------------------------------------
 // Broadcasts the alarm state to satellite units (e.g. a bed shaker) over
@@ -207,12 +212,11 @@ void updateEspNowAlarmState() {
 // patterns both showed up green, exactly what you'd see if it's actually
 // standard GRB after all, so it's set to NEO_GRB below. If colors still
 // look wrong, that's the first thing to re-check.
-// There are three reference-gathering buttons plus rest/startup, each with
+// There are reference-gathering buttons plus rest/startup/alarm, each with
 // its own pattern:
 //   - startup:              blue, counts up from LED 1 to LED 16 over ~1s
 //   - rest (waiting):       all 16 LEDs together, cycling through the rainbow
-//   - calibrating the gain: all green, then counts down LED 16 -> LED 1 over
-//                            the ~1s gain-check window
+//   - alarm (latched):      all red, blinking on/off
 //   - listening for claps:  all red, breathing (fades in and out) - the
 //                            capture rig's "clap" button; these are the
 //                            positive references, what the alarm should
@@ -239,29 +243,6 @@ void updateRestRing() {
   for (int i = 0; i < NEOPIXEL_COUNT; i++) pixel.setPixelColor(i, color);
   pixel.show();
   idleHue += IDLE_HUE_STEP;
-}
-
-// Lights the whole ring green; call once right before the gain check's ~1s
-// measurement window starts.
-void beginGainCheckRing() {
-  for (int i = 0; i < NEOPIXEL_COUNT; i++) pixel.setPixelColor(i, pixel.Color(0, 255, 0));
-  pixel.show();
-}
-
-// Call on every sample during the gain check's measurement window, with the
-// sample index and the window's total sample count. Counts the ring down
-// from LED 16 to LED 1 over that span; lastLitCount carries state between
-// calls so it only redraws when a LED actually needs to change (16 redraws
-// total, not one per sample - calling pixel.show() on every sample would be
-// far too slow for the mic sampling loop's timing).
-void updateGainCheckRing(uint32_t sampleIndex, uint32_t totalSamples, uint32_t &lastLitCount) {
-  uint32_t litCount = NEOPIXEL_COUNT - (sampleIndex * NEOPIXEL_COUNT) / totalSamples;
-  if (litCount == lastLitCount) return;
-  lastLitCount = litCount;
-  for (int i = 0; i < NEOPIXEL_COUNT; i++) {
-    pixel.setPixelColor(i, i < (int)litCount ? pixel.Color(0, 255, 0) : 0);
-  }
-  pixel.show();
 }
 
 // Call periodically during a reference-capture window (clap or ambient
@@ -316,21 +297,6 @@ void beginAlarmRing() {
   pixel.show();
 }
 
-// --- Mic gain check ------------------------------------------------------
-// Run this before recording anything: it tells you whether to turn the
-// preamp's gain up or down, instead of guessing from the clap-detector's
-// feature prints. Pressing the arm/disarm button samples for GAIN_CHECK_MS
-// and reports the raw min/max and a verdict - make noise near the mic
-// (eventually a smoke/CO alarm sound) during that window.
-#define GAIN_CHECK_MS 1000
-#define GAIN_CHECK_SAMPLES (FFT_SAMPLE_RATE * GAIN_CHECK_MS / 1000)
-#define ADC_MAX_COUNT 4095
-#define ADC_FULL_SCALE_V 3.1f    // approx, with ADC_11db attenuation (see docs/preamp-and-clap-capture.md)
-#define RAIL_MARGIN_COUNTS 50    // this close to 0/4095 counts as hitting the rail
-#define LINEAR_LOW_COUNTS  200   // ~0.15V, the ADC's documented linear floor
-#define LINEAR_HIGH_COUNTS 3300  // ~2.5V, the ADC's documented linear ceiling
-#define GOOD_SWING_MIN_COUNTS 800 // starting guess for "loud enough" - retune by ear/eye
-
 float smoothedPot = 0.0f;
 bool ledOn = false;
 unsigned long lastToggle = 0;
@@ -378,29 +344,73 @@ void IRAM_ATTR onSampleTimer() {
   }
 }
 
-// Reads one mic sample, centers it around 0 (raw readings sit near mid-scale,
-// biased there by the preamp circuit - see docs/preamp-and-clap-capture.md),
-// and pushes it into the rolling pre-trigger ring buffer. Returns the raw
-// (uncentered) reading for callers that also need it, e.g. for the FFT.
-int sampleMic() {
-  int raw = analogRead(MIC_PIN);
-  int16_t centered = (int16_t)constrain((raw - 2048) * 16, -32768, 32767);
-  preTriggerRing[ringWriteIndex] = centered;
+// One-time I2S peripheral setup for the mic. ONLY_LEFT matches SEL tied to
+// GND, so each i2s_read() word is one mono sample, not an interleaved
+// stereo pair. Sampling itself is DMA-paced in hardware at sample_rate, so
+// (unlike the old analogRead()-based mic) nothing here needs to busy-wait
+// on micros() for correct timing - i2s_read() just blocks until the next
+// sample is ready.
+void setupI2sMic() {
+  i2s_config_t config = {
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
+    .sample_rate = FFT_SAMPLE_RATE,
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
+    .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
+    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+    .dma_buf_count = 8,
+    .dma_buf_len = 64,
+    .use_apll = false,
+    .tx_desc_auto_clear = false,
+    .fixed_mclk = 0,
+  };
+  i2s_pin_config_t pins = {
+    .mck_io_num = I2S_PIN_NO_CHANGE,
+    .bck_io_num = I2S_BCLK_PIN,
+    .ws_io_num = I2S_LRCL_PIN,
+    .data_out_num = I2S_PIN_NO_CHANGE,
+    .data_in_num = I2S_DOUT_PIN,
+  };
+  if (i2s_driver_install(I2S_MIC_PORT, &config, 0, NULL) != ESP_OK) {
+    Serial.println("I2S mic driver install failed");
+    return;
+  }
+  i2s_set_pin(I2S_MIC_PORT, &pins);
+}
+
+// Reads one sample from the I2S mic and pushes it into the rolling
+// pre-trigger ring buffer. The SPH0645 has a well-documented one-bit data
+// alignment quirk (not a config option - it's how the chip behaves), fixed
+// here with a 1-bit left shift before taking the top 16 bits as a normal
+// signed PCM sample. Unlike the old analog mic, there's no DC bias to
+// subtract first - a digital mic's output is already a proper signed
+// value centered on 0.
+//
+// The exact shift/scaling here is the commonly-documented fix for this
+// chip, but hasn't been verified against this specific board yet - watch
+// the first real sample prints after flashing (very quiet/near-zero even
+// when talking at it, or pegged at the extremes even at rest, both mean
+// this needs adjusting) and report back what you see.
+int16_t sampleMic() {
+  int32_t raw32 = 0;
+  size_t bytesRead = 0;
+  i2s_read(I2S_MIC_PORT, &raw32, sizeof(raw32), &bytesRead, portMAX_DELAY);
+  int32_t shifted = (int32_t)(((uint32_t)raw32) << 1);
+  int16_t sample = (int16_t)(shifted >> 16);
+  preTriggerRing[ringWriteIndex] = sample;
   ringWriteIndex = (ringWriteIndex + 1) % CAPTURE_PRE_SAMPLES;
-  return raw;
+  return sample;
 }
 
 // Captures one window from the mic and returns true if it looks like a clap.
 // Blocks for about FFT_SAMPLES / FFT_SAMPLE_RATE seconds (16ms at the defaults)
 // while it samples - short enough not to hurt the blink/button responsiveness.
+// sampleMic()'s i2s_read() call is itself DMA-paced at FFT_SAMPLE_RATE, so
+// no manual timing loop is needed here (unlike the old analog mic).
 bool captureAndCheckForClap() {
-  const uint32_t sampleIntervalUs = 1000000UL / FFT_SAMPLE_RATE;
-  uint32_t nextSampleTime = micros();
   for (int i = 0; i < FFT_SAMPLES; i++) {
-    while ((int32_t)(micros() - nextSampleTime) < 0) {} // wait until this sample is due
     vReal[i] = (double)sampleMic();
     vImag[i] = 0.0;
-    nextSampleTime += sampleIntervalUs;
   }
 
   // Remove the mic's DC bias so the FFT sees only the AC waveform.
@@ -467,14 +477,12 @@ void performClipCapture(const char *label) {
     Serial.println(preTriggerRing[idx]);
   }
 
+  // sampleMic()'s i2s_read() is DMA-paced at FFT_SAMPLE_RATE already, so no
+  // manual timing loop is needed here (unlike the old analog mic).
   unsigned long captureStartMs = millis();
-  const uint32_t sampleIntervalUs = 1000000UL / FFT_SAMPLE_RATE;
-  uint32_t nextSampleTime = micros();
   for (uint32_t i = 0; i < CAPTURE_POST_SAMPLES; i++) {
-    while ((int32_t)(micros() - nextSampleTime) < 0) {}
-    int raw = sampleMic();
-    nextSampleTime += sampleIntervalUs;
-    Serial.println((int16_t)constrain((raw - 2048) * 16, -32768, 32767));
+    int16_t sample = sampleMic();
+    Serial.println(sample);
     if (isClap) updateBreathingRing(i, millis() - captureStartMs, 255, 0, 0);     // red: listening for claps (positive reference)
     else updateBreathingRing(i, millis() - captureStartMs, 255, 110, 0);          // orange: listening for ambient noise (negative reference)
   }
@@ -482,40 +490,23 @@ void performClipCapture(const char *label) {
   Serial.println("END");
 }
 
-// Samples for GAIN_CHECK_MS, tracking the raw min/max, and prints a verdict
-// on whether the preamp's gain needs to go up or down. Blocks for about
-// GAIN_CHECK_MS while it samples.
-void performGainCheck() {
-  beginGainCheckRing();
-  Serial.println("Gain check: make noise near the mic for the next 1s...");
-
-  int peakMin = ADC_MAX_COUNT, peakMax = 0;
-  uint32_t lastLitCount = NEOPIXEL_COUNT;
-  const uint32_t sampleIntervalUs = 1000000UL / FFT_SAMPLE_RATE;
-  uint32_t nextSampleTime = micros();
-  for (uint32_t i = 0; i < GAIN_CHECK_SAMPLES; i++) {
-    while ((int32_t)(micros() - nextSampleTime) < 0) {}
-    int raw = sampleMic();
-    if (raw < peakMin) peakMin = raw;
-    if (raw > peakMax) peakMax = raw;
-    nextSampleTime += sampleIntervalUs;
-    updateGainCheckRing(i, GAIN_CHECK_SAMPLES, lastLitCount);
+// No gain to check anymore - the SPH0645 has a fixed, factory-calibrated
+// sensitivity, no external gain stage. This just prints raw min/max from a
+// short burst at boot, purely informational, so the SPH0645 bit-shift fix
+// in sampleMic() can be sanity-checked against this specific board: pegged
+// near +-32767 (even at rest) means the shift/scaling needs adjusting;
+// near-zero even while talking at it suggests a wiring issue (check SEL,
+// and that BCLK/LRCL/DOUT match I2S_BCLK_PIN/I2S_LRCL_PIN/I2S_DOUT_PIN).
+#define MIC_SANITY_CHECK_SAMPLES 4000 // 1/4s at 16kHz
+void printMicSanityCheck() {
+  int16_t peakMin = 32767, peakMax = -32768;
+  for (int i = 0; i < MIC_SANITY_CHECK_SAMPLES; i++) {
+    int16_t sample = sampleMic();
+    if (sample < peakMin) peakMin = sample;
+    if (sample > peakMax) peakMax = sample;
   }
-
-  int swing = peakMax - peakMin;
-  Serial.printf("  min=%d (%.2fV)  max=%d (%.2fV)  swing=%d counts\n",
-                peakMin, peakMin * ADC_FULL_SCALE_V / ADC_MAX_COUNT,
-                peakMax, peakMax * ADC_FULL_SCALE_V / ADC_MAX_COUNT, swing);
-
-  if (peakMin <= RAIL_MARGIN_COUNTS || peakMax >= ADC_MAX_COUNT - RAIL_MARGIN_COUNTS) {
-    Serial.println("  CLIPPING AT THE RAILS - decrease gain");
-  } else if (peakMin < LINEAR_LOW_COUNTS || peakMax > LINEAR_HIGH_COUNTS) {
-    Serial.println("  Outside the ADC's linear range - decrease gain a bit");
-  } else if (swing < GOOD_SWING_MIN_COUNTS) {
-    Serial.println("  Too quiet - increase gain");
-  } else {
-    Serial.println("  Gain looks good");
-  }
+  Serial.printf("Mic sanity check: min=%d max=%d (expect well inside +-32767 at rest, "
+                "swinging noticeably wider when you talk at it)\n", peakMin, peakMax);
 }
 
 void setup() {
@@ -535,63 +526,55 @@ void setup() {
   timerAlarmWrite(sampleTimer, 1000000 / WORD_SAMPLE_RATE, true);
   timerAlarmEnable(sampleTimer);
 
-  analogReadResolution(12);
-  analogSetPinAttenuation(MIC_PIN, ADC_11db); // ~0-3.1V range, most linear 0.15-2.5V
+  analogReadResolution(12); // for POT_PIN - the mic is digital now, no ADC involved
   smoothedPot = analogRead(POT_PIN) / 4095.0f;
 
+  setupI2sMic();
+  printMicSanityCheck();
   setupEspNow();
   playStartupAnimation();
 }
 
 void loop() {
-  // --- TEMPORARY: manual alarm/off test wiring ---------------------------
-  // Button 1 (normally gain check) now arms the alarm after a non-blocking
-  // 3s countdown - the rest-mode rainbow keeps animating during the wait,
-  // since nothing here blocks loop(). Button 3 (normally "clap" reference
-  // capture) now just turns it off. Their real behavior (performGainCheck(),
-  // performClipCapture("clap")) is untouched below - swap these blocks back
-  // to restore it.
-  if (armButton.pressedEdge(BUTTON_PIN) && !latched) {
-    Serial.println("TEST: alarm triggering in 3s...");
-    alarmPending = true;
-    alarmPendingStart = millis();
-  }
-  if (alarmPending && millis() - alarmPendingStart >= ALARM_PENDING_MS) {
-    alarmPending = false;
-    latched = true;
-    beginAlarmRing();
-    Serial.println("TEST: alarm ON");
+  // Two buttons: button 1 arms (starts listening for a clap); button 3
+  // disarms (stops listening, and silences an active alarm). The capture
+  // rig's "not clap" button isn't wired to anything right now - button 2
+  // is unused for this test, though performClipCapture() itself still
+  // works if called.
+  if (armButton.pressedEdge(BUTTON_PIN)) {
+    listening = true;
+    Serial.println("Listening for a clap...");
   }
   if (clapButton.pressedEdge(CAPTURE_CLAP_BUTTON_PIN)) {
-    alarmPending = false; // cancel a pending countdown too, not just an active alarm
+    listening = false;
     latched = false;
-    Serial.println("TEST: alarm OFF");
+    Serial.println("Disarmed");
   }
-  if (notClapButton.pressedEdge(CAPTURE_NOTCLAP_BUTTON_PIN)) performClipCapture("not_clap");
-  // --- end temporary test wiring -----------------------------------------
 
-  // Not temporary: a satellite's own on/off button should be able to bring
-  // this board back in sync too, not just the other way around.
+  // A satellite's own on/off button should be able to bring this board
+  // back in sync too, not just the other way around.
   if (hasPendingRemoteUpdate) {
     hasPendingRemoteUpdate = false;
-    alarmPending = false; // a remote update always overrides a local countdown
     if (pendingRemoteLatched != latched) {
       latched = pendingRemoteLatched;
+      if (!latched) listening = false; // match the local disarm button's full reset
       Serial.printf("ESP-NOW recv -> remote set alarm %s\n", latched ? "ON" : "OFF");
       if (latched) beginAlarmRing();
     }
   }
 
-  // TEMPORARY: the real clap detector's thresholds haven't been retuned
-  // since the TL072 preamp went in (ambient energy alone was already
-  // hundreds of millions, way above ENERGY_MIN_THRESHOLD=3000 - see
-  // docs/preamp-and-clap-capture.md), so it's very likely flagging ordinary
-  // room noise as a clap on every loop. That would re-set latched = true
-  // the instant the test "off" button clears it, making the alarm ring
-  // look stuck on. Still runs and prints for later tuning, just doesn't
-  // drive latched while testing the manual buttons above - restore the
-  // `if (...) latched = true;` once the thresholds are retuned.
-  captureAndCheckForClap();
+  // The clap detector's thresholds haven't been tuned at all yet for the
+  // new I2S mic (a completely different signal source from the old analog
+  // preamp) - expect false triggers until ENERGY_MIN_THRESHOLD etc. are
+  // retuned against real readings. "Clap" prints whenever it fires,
+  // whether or not currently listening, so you can see that happening.
+  if (captureAndCheckForClap()) {
+    Serial.println("Clap");
+    if (listening) {
+      latched = true;
+      beginAlarmRing();
+    }
+  }
 
   if (!latched) wordPlaying = false; // disarming cuts the speech
 
