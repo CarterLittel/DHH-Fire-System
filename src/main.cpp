@@ -234,7 +234,11 @@ Adafruit_NeoPixel pixel(NEOPIXEL_COUNT, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800);
 #define IDLE_HUE_MIN  7282             // ~40 degrees
 #define IDLE_HUE_SPAN 50972            // leaves out ~40 degrees on each side (80 total)
 #define IDLE_HUE_STEP (IDLE_HUE_SPAN / 160) // ~160 steps per lap -> ~5s per full cycle
-uint16_t idleHue = 0; // free-running; wrapped into [IDLE_HUE_MIN, IDLE_HUE_MIN+IDLE_HUE_SPAN) below
+// Stays within [0, IDLE_HUE_SPAN) - wrapped explicitly below, not via
+// uint16_t's own overflow at 65536, which doesn't divide evenly into
+// IDLE_HUE_SPAN and caused a visible glitch (a short second pass back
+// through orange/yellow/green) once per lap.
+uint16_t idleHue = 0;
 unsigned long lastIdleStep = 0;
 
 // Non-blocking; call every loop() iteration. Only actually redraws every
@@ -243,11 +247,12 @@ void updateRestRing() {
   unsigned long now = millis();
   if (now - lastIdleStep < IDLE_STEP_MS) return;
   lastIdleStep = now;
-  uint16_t hue = IDLE_HUE_MIN + (idleHue % IDLE_HUE_SPAN);
+  uint16_t hue = IDLE_HUE_MIN + idleHue;
   uint32_t color = pixel.ColorHSV(hue);
   for (int i = 0; i < NEOPIXEL_COUNT; i++) pixel.setPixelColor(i, color);
   pixel.show();
   idleHue += IDLE_HUE_STEP;
+  if (idleHue >= IDLE_HUE_SPAN) idleHue -= IDLE_HUE_SPAN;
 }
 
 // Call periodically during a reference-capture window (clap or ambient
