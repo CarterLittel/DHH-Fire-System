@@ -248,7 +248,10 @@ void updateRestRing() {
   if (now - lastIdleStep < IDLE_STEP_MS) return;
   lastIdleStep = now;
   uint16_t hue = IDLE_HUE_MIN + idleHue;
-  uint32_t color = pixel.ColorHSV(hue);
+  // Raw HSV->RGB on these LEDs isn't perceptually even - red/green render
+  // disproportionately bright and seem to linger, blue/violet render dim
+  // and flash past. gamma32() corrects for that (the standard NeoPixel fix).
+  uint32_t color = pixel.gamma32(pixel.ColorHSV(hue));
   for (int i = 0; i < NEOPIXEL_COUNT; i++) pixel.setPixelColor(i, color);
   pixel.show();
   idleHue += IDLE_HUE_STEP;
