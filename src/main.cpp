@@ -8,10 +8,11 @@
 #include "words.h"
 
 #define LED_PIN 7
-#define POT_PIN 6 // ADC1_CH5
-#define BUTTON_PIN 5 // button to GND, uses internal pull-up
+#define BUTTON_PIN 5 // "arm" button to GND, uses internal pull-up - starts listening for a clap
+#define RECORD_CLAP_BUTTON_PIN 6 // button to GND, uses internal pull-up - records a "clap" reference clip
 // GPIO4 is free - it used to carry a plain "armed" LED, now folded into the
-// status NeoPixel below.
+// status NeoPixel below. The potentiometer that used to be on GPIO6 is
+// gone too - the blink rate is a fixed BLINK_INTERVAL_MS now.
 // Strapping pin (sets the boot mode) - works fine as an output, but keep it
 // in mind if boot problems ever show up (see docs/preamp-and-clap-capture.md).
 #define BUZZER_PIN 3 // passive buzzer module I/O pin, driven by LEDC PWM
@@ -36,9 +37,7 @@
 
 #define DEBOUNCE_MS 30
 
-#define BLINK_MIN_MS   50   // pot fully one way
-#define BLINK_MAX_MS 1000   // pot fully the other way
-#define POT_SMOOTHING 0.1f  // one-pole filter, lower = smoother
+#define BLINK_INTERVAL_MS 500 // fixed now that the rate potentiometer is gone - arbitrary pick, change freely
 
 // --- Clap detector -----------------------------------------------------
 // Samples the mic's raw analog signal and runs an FFT on each window, rather
@@ -81,8 +80,8 @@ unsigned long lastFeaturePrint = 0;
 // that lands right as the button is pressed is never missed. See
 // docs/preamp-and-clap-capture.md for the capture design and the companion
 // tools/receive_clip.py script that turns the serial stream into WAV files.
-#define CAPTURE_CLAP_BUTTON_PIN    15 // button to GND, uses internal pull-up
-#define CAPTURE_NOTCLAP_BUTTON_PIN 16 // button to GND, uses internal pull-up
+#define RECORD_NOTCLAP_BUTTON_PIN 15 // button to GND, uses internal pull-up - records a "not clap" reference clip
+#define DISARM_BUTTON_PIN         16 // button to GND, uses internal pull-up - clears listening and the alarm
 
 #define CAPTURE_PRE_MS   500
 #define CAPTURE_POST_MS 1000
@@ -229,8 +228,13 @@ void updateEspNowAlarmState() {
 Adafruit_NeoPixel pixel(NEOPIXEL_COUNT, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800);
 
 #define IDLE_STEP_MS 30               // how often the rest-mode color advances
-#define IDLE_HUE_STEP (65536 / 200)   // ~200 steps per lap -> ~6s per full rainbow
-uint16_t idleHue = 0;
+// Skips a ~40-degree margin around red on both ends of the hue wheel, so the
+// rest-mode rainbow never shows anything reddish enough to be mistaken for
+// the alarm's solid red blink.
+#define IDLE_HUE_MIN  7282             // ~40 degrees
+#define IDLE_HUE_SPAN 50972            // leaves out ~40 degrees on each side (80 total)
+#define IDLE_HUE_STEP (IDLE_HUE_SPAN / 160) // ~160 steps per lap -> ~5s per full cycle
+uint16_t idleHue = 0; // free-running; wrapped into [IDLE_HUE_MIN, IDLE_HUE_MIN+IDLE_HUE_SPAN) below
 unsigned long lastIdleStep = 0;
 
 // Non-blocking; call every loop() iteration. Only actually redraws every
@@ -239,7 +243,8 @@ void updateRestRing() {
   unsigned long now = millis();
   if (now - lastIdleStep < IDLE_STEP_MS) return;
   lastIdleStep = now;
-  uint32_t color = pixel.ColorHSV(idleHue);
+  uint16_t hue = IDLE_HUE_MIN + (idleHue % IDLE_HUE_SPAN);
+  uint32_t color = pixel.ColorHSV(hue);
   for (int i = 0; i < NEOPIXEL_COUNT; i++) pixel.setPixelColor(i, color);
   pixel.show();
   idleHue += IDLE_HUE_STEP;
@@ -297,7 +302,6 @@ void beginAlarmRing() {
   pixel.show();
 }
 
-float smoothedPot = 0.0f;
 bool ledOn = false;
 unsigned long lastToggle = 0;
 
@@ -329,8 +333,9 @@ struct Debouncer {
 };
 
 Debouncer armButton;
-Debouncer clapButton;
-Debouncer notClapButton;
+Debouncer recordClapButton;
+Debouncer recordNotClapButton;
+Debouncer disarmButton;
 
 // Runs at WORD_SAMPLE_RATE: outputs the next sample as a PWM duty cycle.
 void IRAM_ATTR onSampleTimer() {
@@ -513,8 +518,9 @@ void setup() {
   Serial.begin(115200);
   pinMode(LED_PIN, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
-  pinMode(CAPTURE_CLAP_BUTTON_PIN, INPUT_PULLUP);
-  pinMode(CAPTURE_NOTCLAP_BUTTON_PIN, INPUT_PULLUP);
+  pinMode(RECORD_CLAP_BUTTON_PIN, INPUT_PULLUP);
+  pinMode(RECORD_NOTCLAP_BUTTON_PIN, INPUT_PULLUP);
+  pinMode(DISARM_BUTTON_PIN, INPUT_PULLUP);
 
   pixel.begin();
 
@@ -526,9 +532,6 @@ void setup() {
   timerAlarmWrite(sampleTimer, 1000000 / WORD_SAMPLE_RATE, true);
   timerAlarmEnable(sampleTimer);
 
-  analogReadResolution(12); // for POT_PIN - the mic is digital now, no ADC involved
-  smoothedPot = analogRead(POT_PIN) / 4095.0f;
-
   setupI2sMic();
   printMicSanityCheck();
   setupEspNow();
@@ -536,16 +539,17 @@ void setup() {
 }
 
 void loop() {
-  // Three buttons: button 1 arms (starts listening for a clap); button 2
-  // records a labeled "not clap" reference clip (ambient noise / stuff to
-  // ignore); button 3 disarms (stops listening, and silences an active
-  // alarm).
+  // Four buttons: button 1 arms (starts listening for a clap); button 2
+  // records a labeled "clap" reference clip (positive examples); button 3
+  // records a "not clap" reference clip (ambient noise / stuff to ignore);
+  // button 4 disarms (stops listening, and silences an active alarm).
   if (armButton.pressedEdge(BUTTON_PIN)) {
     listening = true;
     Serial.println("Listening for a clap...");
   }
-  if (notClapButton.pressedEdge(CAPTURE_NOTCLAP_BUTTON_PIN)) performClipCapture("not_clap");
-  if (clapButton.pressedEdge(CAPTURE_CLAP_BUTTON_PIN)) {
+  if (recordClapButton.pressedEdge(RECORD_CLAP_BUTTON_PIN)) performClipCapture("clap");
+  if (recordNotClapButton.pressedEdge(RECORD_NOTCLAP_BUTTON_PIN)) performClipCapture("not_clap");
+  if (disarmButton.pressedEdge(DISARM_BUTTON_PIN)) {
     listening = false;
     latched = false;
     Serial.println("Disarmed");
@@ -586,13 +590,8 @@ void loop() {
   if (latched) updateAlarmRing();
   else updateRestRing();
 
-  float raw = analogRead(POT_PIN) / 4095.0f;
-  smoothedPot += POT_SMOOTHING * (raw - smoothedPot);
-
-  // Non-blocking timing so pot changes apply immediately, not after a delay().
-  unsigned long interval = BLINK_MIN_MS + smoothedPot * (BLINK_MAX_MS - BLINK_MIN_MS);
   unsigned long now = millis();
-  if (now - lastToggle >= interval) {
+  if (now - lastToggle >= BLINK_INTERVAL_MS) {
     lastToggle = now;
     ledOn = !ledOn;
     digitalWrite(LED_PIN, ledOn);

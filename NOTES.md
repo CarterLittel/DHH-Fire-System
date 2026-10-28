@@ -12,13 +12,12 @@ https://claude.ai/code/artifact/2f8ae303-325a-4aa8-af59-80cae7dc3c63), for the
 
 ## Overview
 
-An ESP32-S3 DevKitC-1 board (PlatformIO, Arduino framework) that blinks an LED, listens for a clap, and speaks "fire" through a buzzer while alarming.
+An ESP32-S3 DevKitC-1 board (PlatformIO, Arduino framework) that blinks an LED at a fixed rate, listens for a clap, and speaks "fire" through a buzzer while alarming.
 
-- An LED blinks at a rate set by a potentiometer.
 - Button 1 arms the system - it starts **listening** for a clap, but isn't alarming yet.
 - When the clap detector hears one while listening, it **alarms**: buzzer speech, NeoPixel ring, ESP-NOW broadcast all turn on. Every detected clap also prints a plain `Clap` line to serial, whether or not the system happens to be listening at the time.
-- Button 3 disarms - clears both listening and the alarm, a full reset. You need to press button 1 again to listen again.
-- Button 2 records a labeled "not clap" reference clip (ambient noise / things to ignore) for offline tuning - see Clap capture rig, below.
+- Button 4 disarms - clears both listening and the alarm, a full reset. You need to press button 1 again to listen again.
+- Buttons 2 and 3 record labeled reference clips ("clap" and "not clap") for offline tuning - see Clap capture rig, below.
 - A status NeoPixel ring shows what the board is doing (see Status NeoPixel, below).
 - Whenever the alarm state changes, it broadcasts that over ESP-NOW to any satellite unit listening (e.g. a bed shaker) - see [docs/esp-now-protocol.md](docs/esp-now-protocol.md).
 
@@ -26,19 +25,19 @@ The firmware lives in one file, `src/main.cpp`.
 
 ## Hardware & wiring
 
-**Parts:** ESP32-S3 DevKitC-1, 1 plain LED + 330Ω resistor, 1 NeoPixel ring (16 LEDs, RGB data order, not the usual GRB), 10k potentiometer, 3 momentary push buttons, passive buzzer/piezo module (no onboard oscillator - it must be driven at an audio frequency, it can't just be switched on/off), Adafruit SPH0645 I2S MEMS mic (see Microphone (I2S), below).
+**Parts:** ESP32-S3 DevKitC-1, 1 plain LED + 330Ω resistor, 1 NeoPixel ring (16 LEDs, GRB data order), 4 momentary push buttons, passive buzzer/piezo module (no onboard oscillator - it must be driven at an audio frequency, it can't just be switched on/off), Adafruit SPH0645 I2S MEMS mic (see Microphone (I2S), below). No potentiometer anymore - the blink rate is fixed in firmware.
 
 | Pin | Connects to | Notes |
 | --- | --- | --- |
-| GPIO7 | LED 1 (blink) anode, via resistor to GND | Blinks at the pot's rate |
-| GPIO6 | Potentiometer wiper | Outer legs to 3.3V and GND (not 5V - ADC pin isn't 5V tolerant) |
+| GPIO7 | LED 1 (blink) anode, via resistor to GND | Blinks at a fixed rate (`BLINK_INTERVAL_MS`) |
 | GPIO5 | Button 1 ("arm"), other leg to GND | Uses the internal pull-up; starts listening for a clap |
+| GPIO6 | Button 2 ("record clap"), other leg to GND | Uses the internal pull-up; saves a labeled "clap" reference clip over serial - freed up when the rate potentiometer that used to live here was removed |
 | GPIO3 | Buzzer I/O pin | Driven as PWM audio (LEDC peripheral). Strapping pin - works fine as an output, but keep it in mind if boot problems ever show up |
 | GPIO14 | Mic BCLK | I2S bit clock |
 | GPIO12 | Mic LRCL (WS) | I2S word select |
 | GPIO13 | Mic DOUT | I2S data in |
-| GPIO15 | Button 3 ("disarm"), other leg to GND | Uses the internal pull-up; clears listening and the alarm |
-| GPIO16 | Button 2 ("not clap"), other leg to GND | Uses the internal pull-up; saves a labeled ambient-noise reference clip over serial |
+| GPIO15 | Button 3 ("record not clap"), other leg to GND | Uses the internal pull-up; saves a labeled ambient-noise reference clip over serial |
+| GPIO16 | Button 4 ("disarm"), other leg to GND | Uses the internal pull-up; clears listening and the alarm |
 | GPIO17 | Status NeoPixel ring data in | 16 LEDs - see Status NeoPixel, below |
 | 3.3V / GND | Mic VCC / GND | Mic's SEL pin is left unconnected - see Microphone (I2S) |
 
@@ -53,11 +52,11 @@ An Adafruit SPH0645 I2S MEMS mic, replacing an earlier analog electret-mic-plus-
 
 ## Firmware behavior
 
-`loop()` reads the buttons, runs the clap detector, reads the pot, and toggles the blink - all non-blocking.
+`loop()` reads the buttons, runs the clap detector, and toggles the blink - all non-blocking.
 
-- **Blink rate:** the pot value (smoothed with a one-pole filter) maps to a blink interval between 50ms (fast) and 1000ms (slow).
-- **Listening (`listening` flag):** starts `false`. Button 1 sets it `true`. Button 3 clears it back to `false`, along with the alarm.
-- **Alarming (`latched` flag):** starts `false`. The clap detector sets it `true` only when it hears a clap while `listening` is `true`. Button 3 clears it.
+- **Blink rate:** fixed at `BLINK_INTERVAL_MS` (500ms by default) - was pot-controlled before the potentiometer was removed; change that one constant to adjust it.
+- **Listening (`listening` flag):** starts `false`. Button 1 sets it `true`. Button 4 clears it back to `false`, along with the alarm.
+- **Alarming (`latched` flag):** starts `false`. The clap detector sets it `true` only when it hears a clap while `listening` is `true`. Button 4 clears it.
 - **Speech ("fire"):** on every blink-on, while alarming, the buzzer plays a pre-recorded "fire" sample. Since the ESP32-S3 has no DAC, the sample is 8-bit PCM played back as PWM (a fast fixed carrier whose duty cycle follows the waveform), driven by a hardware timer interrupt so it doesn't block the rest of the loop.
 - **Generating the sample:** `tools/make_words.py` uses macOS's `say` + `afconvert` to synthesize a word, trims silence, boosts high frequencies (piezo buzzers reproduce highs much better than lows), and writes it into `src/words.h`. Re-run it with a different word list to change what's spoken.
 
@@ -88,19 +87,17 @@ A 16-LED NeoPixel ring on GPIO17 (RGB data order, not the usual GRB - set via `N
 
 - **Startup:** blue, counts up from LED 1 to LED 16 over about a second.
 - **Alarming (`latched`):** solid red, blinking on/off every 300ms.
-- **Recording a "not clap" reference clip** (button 2): orange, breathing (fades in and out).
-- **Otherwise (rest/listening):** all 16 LEDs together, cycling through the rainbow - doesn't currently distinguish listening from idle.
-
-There's also a red-breathing "listening for claps" pattern (`updateBreathingRing` called with red) for recording a positive "clap" reference clip, from when the project had a dedicated clap-capture button - nothing currently calls it, since that button (GPIO15) is now disarm. Worth knowing if you want a way to record positive clap references again.
+- **Recording a "clap" reference clip** (button 2): red, breathing (fades in and out).
+- **Recording a "not clap" reference clip** (button 3): orange, breathing (fades in and out).
+- **Otherwise (rest/listening):** all 16 LEDs together, cycling through the rainbow - doesn't currently distinguish listening from idle. The cycle skips a ~40° margin around red on both sides of the hue wheel (`IDLE_HUE_MIN`/`IDLE_HUE_SPAN` in `src/main.cpp`), so it's never mistakable for the alarm's solid red.
 
 ## Clap capture rig
 
-Collects labeled "not clap" audio clips over serial, to tune or train the detector offline instead of guessing thresholds from the live feature prints alone. See [docs/preamp-and-clap-capture.md](docs/preamp-and-clap-capture.md) for the original design rationale (rolling pre-trigger buffer, why negatives matter, why claps are only a stepping stone toward recognizing smoke/CO sirens) - written for the old analog mic, but the capture design itself is unchanged.
+Collects labeled audio clips over serial, to tune or train the detector offline instead of guessing thresholds from the live feature prints alone. See [docs/preamp-and-clap-capture.md](docs/preamp-and-clap-capture.md) for the original design rationale (rolling pre-trigger buffer, why negatives matter, why claps are only a stepping stone toward recognizing smoke/CO sirens) - written for the old analog mic, but the capture design itself is unchanged.
 
-- Press button 2 (GPIO16); the status NeoPixel breathes orange while the post-press second is captured.
-- The clip streams over serial (one sample per line) as `CLIP label=not_clap rate=16000 samples=...`, ending with `END`.
-- Run `tools/receive_clip.py` on your computer first (`pip3 install pyserial` if needed) - it listens on serial and saves each clip to `data/not_clap/NNNN.wav`.
-- `performClipCapture("clap")` (positive clap references) still exists but isn't wired to a button right now - see Status NeoPixel, above.
+- Press button 2 (GPIO6) for a "clap" reference, or button 3 (GPIO15) for a "not clap" one; the status NeoPixel breathes red or orange (respectively) while the post-press second is captured.
+- Each clip streams over serial (one sample per line) as `CLIP label=clap rate=16000 samples=...` (or `label=not_clap`), ending with `END`.
+- Run `tools/receive_clip.py` on your computer first (`pip3 install pyserial` if needed) - it listens on serial and saves each clip to `data/<label>/NNNN.wav`.
 
 ## Open items & next steps
 
@@ -111,8 +108,8 @@ Collects labeled "not clap" audio clips over serial, to tune or train the detect
 
 | Item | Notes |
 | --- | --- |
-| Enclosure | Box/panel to mount the board, the LED, NeoPixel, pot, buttons, buzzer, and mic with the mic's diaphragm exposed |
+| Enclosure | Box/panel to mount the board, the LED, NeoPixel, buttons, buzzer, and mic with the mic's diaphragm exposed |
 | Panel layout | Where each control sits, labeling, any front-panel graphics |
-| Parts sourcing & cost | Confirm exact part numbers/suppliers for the pot, button, buzzer, and mic board; total BOM cost |
+| Parts sourcing & cost | Confirm exact part numbers/suppliers for the buttons, buzzer, and mic board; total BOM cost |
 | Power | USB power only, or add a battery + regulator for portable use |
 | Mic placement | How exposed/shielded the mic needs to be so clapping is reliably picked up without excess handling noise |
