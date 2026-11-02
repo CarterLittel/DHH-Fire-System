@@ -8,16 +8,21 @@ https://claude.ai/code/artifact/2f8ae303-325a-4aa8-af59-80cae7dc3c63), for the
 > [docs/preamp-and-clap-capture.md](docs/preamp-and-clap-capture.md) - see
 > Microphone (I2S), below, for the current mic. The ESP-NOW link to
 > satellite units (e.g. a bed shaker) is documented in
-> [docs/esp-now-protocol.md](docs/esp-now-protocol.md).
+> [docs/esp-now-protocol.md](docs/esp-now-protocol.md). The real target -
+> recognizing actual smoke/CO alarm patterns, not just claps - is in
+> [tools/detector/](../tools/detector/) and ported to firmware in Alarm
+> detector, below. `docs/alarm-recognition.md`, which `tools/detector/`
+> refers to as the design doc for that pipeline, doesn't actually exist in
+> the repo yet - worth tracking down or recreating.
 
 ## Overview
 
 An ESP32-S3 DevKitC-1 board (PlatformIO, Arduino framework) that blinks an LED at a fixed rate, listens for a clap, and speaks "fire" through a buzzer while alarming.
 
-- Button 1 arms the system - it starts **listening** for a clap, but isn't alarming yet.
-- When the clap detector hears one while listening, it **alarms**: buzzer speech, NeoPixel ring, ESP-NOW broadcast all turn on. Every detected clap also prints a plain `Clap` line to serial, whether or not the system happens to be listening at the time.
+- Button 1 arms the system - it starts **listening** for a clap or a real smoke/CO alarm pattern, but isn't alarming yet.
+- Two independent detectors run all the time, armed or not: a hand-tuned clap heuristic, and an ML-based T3/T4 (smoke/CO) pattern matcher - see Clap detector and Alarm detector, below. Either one, while listening, triggers the **alarm**: buzzer speech, NeoPixel ring, ESP-NOW broadcast all turn on.
 - Button 4 disarms - clears both listening and the alarm, a full reset. You need to press button 1 again to listen again.
-- Buttons 2 and 3 record labeled reference clips ("clap" and "not clap") for offline tuning - see Clap capture rig, below.
+- Buttons 2 and 3 record labeled reference clips ("alarm" and "not clap") for offline tuning/retraining - see Clap capture rig, below.
 - A status NeoPixel ring shows what the board is doing (see Status NeoPixel, below).
 - Whenever the alarm state changes, it broadcasts that over ESP-NOW to any satellite unit listening (e.g. a bed shaker) - see [docs/esp-now-protocol.md](docs/esp-now-protocol.md).
 
@@ -31,7 +36,7 @@ The firmware lives in one file, `src/main.cpp`.
 | --- | --- | --- |
 | GPIO7 | LED 1 (blink) anode, via resistor to GND | Blinks at a fixed rate (`BLINK_INTERVAL_MS`) |
 | GPIO5 | Button 1 ("arm"), other leg to GND | Uses the internal pull-up; starts listening for a clap |
-| GPIO6 | Button 2 ("record clap"), other leg to GND | Uses the internal pull-up; saves a labeled "clap" reference clip over serial - freed up when the rate potentiometer that used to live here was removed |
+| GPIO6 | Button 2 ("record alarm"), other leg to GND | Uses the internal pull-up; saves a labeled "alarm" reference clip over serial - freed up when the rate potentiometer that used to live here was removed |
 | GPIO3 | Buzzer I/O pin | Driven as PWM audio (LEDC peripheral). Strapping pin - works fine as an output, but keep it in mind if boot problems ever show up |
 | GPIO14 | Mic BCLK | I2S bit clock |
 | GPIO12 | Mic LRCL (WS) | I2S word select |
@@ -79,7 +84,21 @@ This is a hand-tuned heuristic, not trained machine learning. It samples the mic
 
 **Current thresholds (in `src/main.cpp`):** `ENERGY_MIN_THRESHOLD = 3000`, `FLATNESS_MIN_THRESHOLD = 0.35`, `ONSET_MIN_RATIO = 4.0`. These are leftover placeholders from the old analog mic and haven't been retuned at all for the I2S mic's completely different signal characteristics - expect them to need a fresh pass. The firmware prints live `energy / flatness / onsetRatio / background` values over serial every 150ms, plus the `Clap` line when one's detected.
 
-**Future upgrade path:** true trained recognition of specific words or sounds (rejecting some, accepting others, the way a wake-word engine does) would need a trained model - e.g. Edge Impulse or TensorFlow Lite Micro. That's a materially bigger project than this heuristic and hasn't been started.
+**Future upgrade path:** superseded by the alarm detector below, which is exactly this - a trained model recognizing the real target sound.
+
+## Alarm detector
+
+The actual target: recognizing a real smoke (T3) or CO (T4) alarm's beep pattern, not just a clap. `src/main.cpp`'s alarm-detector section is a best-effort port of [tools/detector/detector.py](../tools/detector/detector.py) - **that Python script is the reference**; it runs on recorded WAVs so it can be tuned/tested offline, and this firmware should behave the same. Any mismatch found by testing the same clip against both is a firmware bug, not a design question. See `tools/detector/README.md` for the full pipeline writeup and current accuracy numbers (Nov 2026: 6/6 on real recordings, both the hand-tuned rules and the ML version).
+
+Stages, run every 16ms hop on the mic:
+1. **Features:** a 512-point Hann-windowed FFT (separate from the clap detector's own 256-point one - different window size, different overlap, just fed from the same mic hops); energy/peak-frequency/tonality in the 2.5-4kHz (piezo) and 400-700Hz (low-frequency sounder) bands; an adaptive noise floor per band; 24 log-spaced bands 250Hz-7.5kHz for the ML model.
+2. **Beep on/off:** the tiny MLP in `tools/detector/frame_model.h` (84 -> 32 ReLU -> 1 sigmoid, ~2.8k weights, generated by `train_frame_model.py` and included directly into firmware), gated to tonal sound actually in one of the two alarm bands.
+3. **Dip test:** a hop only counts as "on" while within a few dB of its band's recent peak, so a beep's room echo isn't mistaken for more beep.
+4. **Pattern + confirm:** T3 = three 0.5s beeps 0.5s apart; T4 = four 0.1s beeps 0.1s apart; ±30% tolerance. Confirmed after two matching groups in a row, separated by the pattern's long gap (stray noise in that gap is tolerated).
+
+**Known gap vs. the Python reference:** `detector.py`'s segment/pattern matching is a batch pass that can slide its matching window back and forth over a whole recording's segment list. The firmware sees one hop at a time and can't do that, so stage 4 is reformulated as an online streaming state machine - same rules, applied incrementally as each segment completes, rather than re-verified. Should produce the same results on well-formed alarm patterns; hasn't been checked against the Python version on real recordings yet. `chirps()` (isolated low-battery-chirp reporting) hasn't been ported at all - it doesn't gate the alarm trigger either way.
+
+**Not yet validated on real hardware.** This was ported and built to compile cleanly, but the device hasn't been tested against an actual alarm sound yet. `src/main.cpp` prints a `alarm: hiDb=... loDb=... mlp=... beep=... T3on=... T4on=...` debug line every 500ms, and `ALARM: smoke pattern (T3) confirmed` / `... CO pattern (T4) confirmed` on a real detection - the next step is playing the real recordings from `data/real/` at the mic and checking the firmware's verdict against `python3 tools/detector/detector.py` run on the same clip.
 
 ## Status NeoPixel
 
@@ -87,7 +106,7 @@ A 16-LED NeoPixel ring on GPIO17 (RGB data order, not the usual GRB - set via `N
 
 - **Startup:** blue, counts up from LED 1 to LED 16 over about a second.
 - **Alarming (`latched`):** solid red, blinking on/off every 300ms.
-- **Recording a "clap" reference clip** (button 2): red, breathing (fades in and out).
+- **Recording an "alarm" reference clip** (button 2): red, breathing (fades in and out).
 - **Recording a "not clap" reference clip** (button 3): orange, breathing (fades in and out).
 - **Otherwise (rest/listening):** all 16 LEDs together, cycling through the rainbow - doesn't currently distinguish listening from idle. The cycle skips a ~40° margin around red on both sides of the hue wheel (`IDLE_HUE_MIN`/`IDLE_HUE_SPAN` in `src/main.cpp`), so it's never mistakable for the alarm's solid red.
 
@@ -95,14 +114,18 @@ A 16-LED NeoPixel ring on GPIO17 (RGB data order, not the usual GRB - set via `N
 
 Collects labeled audio clips over serial, to tune or train the detector offline instead of guessing thresholds from the live feature prints alone. See [docs/preamp-and-clap-capture.md](docs/preamp-and-clap-capture.md) for the original design rationale (rolling pre-trigger buffer, why negatives matter, why claps are only a stepping stone toward recognizing smoke/CO sirens) - written for the old analog mic, but the capture design itself is unchanged.
 
-- Press button 2 (GPIO6) for a "clap" reference, or button 3 (GPIO15) for a "not clap" one; the status NeoPixel breathes red or orange (respectively) while the post-press second is captured.
-- Each clip streams over serial (one sample per line) as `CLIP label=clap rate=16000 samples=...` (or `label=not_clap`), ending with `END`.
+- Press button 2 (GPIO6) for an "alarm" reference, or button 3 (GPIO15) for a "not clap" one; the status NeoPixel breathes red or orange (respectively) while the post-press second is captured.
+- Each clip streams over serial (one sample per line) as `CLIP label=alarm rate=16000 samples=...` (or `label=not_clap`), ending with `END`.
 - Run `tools/receive_clip.py` on your computer first (`pip3 install pyserial` if needed) - it listens on serial and saves each clip to `data/<label>/NNNN.wav`.
+- These feed back into `tools/detector/`, not just the retired rule-based clap thresholds above - see Alarm detector's "Next steps" in `tools/detector/README.md` (a real CO alarm recording especially is still missing).
 
 ## Open items & next steps
 
 **Code-adjacent, still pending:**
-- Record real `energy` / `flatness` / `onsetRatio` values (quiet, talking, clapping) from the serial monitor and set the three thresholds in `src/main.cpp` accordingly.
+- Record real `energy` / `flatness` / `onsetRatio` values (quiet, talking, clapping) from the serial monitor and set the clap detector's three thresholds in `src/main.cpp` accordingly.
+- Validate the alarm detector against real hardware: play the `data/real/` recordings at the mic, compare the firmware's serial output against `python3 tools/detector/detector.py` on the same clips.
+- Track down or recreate `docs/alarm-recognition.md` - referenced by `tools/detector/` as the design doc, but missing from the repo.
+- Record a real CO (T4) alarm through the mic - `tools/detector/README.md` notes there isn't one yet, so T4 numbers are synthetic-only.
 
 **Non-code, to work through:**
 
