@@ -331,6 +331,20 @@ void beginAlarmRing() {
   pixel.show();
 }
 
+// The board's own single onboard NeoPixel (GPIO48, separate from the
+// 16-LED ring on GPIO17) - a plain armed/disarmed indicator, since the ring
+// deliberately stays in its rainbow pattern while listening (only changing
+// when the alarm actually triggers). Arduino-ESP32's own neopixelWrite()
+// helper already knows this specific LED's wire order, so no NEO_GRB/
+// NEO_RGB guessing like the ring needed.
+bool onboardPixelShown = false; // what's currently displayed - only write on change
+void updateOnboardPixel() {
+  if (listening == onboardPixelShown) return;
+  onboardPixelShown = listening;
+  if (listening) neopixelWrite(RGB_BUILTIN, 255, 0, 0);
+  else neopixelWrite(RGB_BUILTIN, 0, 0, 0);
+}
+
 bool ledOn = false;
 unsigned long lastToggle = 0;
 
@@ -831,8 +845,9 @@ struct PatternMatcher {
 };
 
 // Returns true exactly on the hop where a NEW confirmation (2 linked groups)
-// completes.
-bool pmOnFrame(PatternMatcher &pm, const PatternConfig &cfg, bool frameOn, float frameStart) {
+// completes. `name` is just for the debug print below, so a false alarm's
+// log line says which pattern (and with what timing) actually fired.
+bool pmOnFrame(PatternMatcher &pm, const PatternConfig &cfg, bool frameOn, float frameStart, const char *name) {
   float segStart, segDur;
   if (!sbUpdate(pm.sb, frameOn, frameStart, segStart, segDur)) return false;
   if (segDur < 0.5f * cfg.onS) return false; // clean(): a stray click never even enters the window
@@ -867,6 +882,7 @@ bool pmOnFrame(PatternMatcher &pm, const PatternConfig &cfg, bool frameOn, float
     linked = strayOk && patternNear(groupStart - pm.lastGroupEnd, cfg.gapS);
   }
   pm.run = linked ? pm.run + 1 : 1;
+  Serial.printf("%s group @ %.2fs-%.2fs (linked=%d run=%d)\n", name, groupStart, groupEnd, linked, pm.run);
   pm.haveLastGroup = true;
   pm.lastGroupEnd = groupEnd;
   pm.lastGroupStartSegIndex = groupStartSegIndex;
@@ -908,8 +924,8 @@ bool alarmDetectorOnHop(const int16_t *hop) {
   bool onT3 = beepOn && alarmDipMask(F, 10.0f, 62); // DIP["T3"] = (10dB, 1.0s)
   bool onT4 = beepOn && alarmDipMask(F, 4.0f, 12);  // DIP["T4"] = (4dB, 0.2s)
 
-  bool t3Confirmed = pmOnFrame(t3Matcher, PATTERN_T3, onT3, alarmStreamTime);
-  bool t4Confirmed = pmOnFrame(t4Matcher, PATTERN_T4, onT4, alarmStreamTime);
+  bool t3Confirmed = pmOnFrame(t3Matcher, PATTERN_T3, onT3, alarmStreamTime, "T3");
+  bool t4Confirmed = pmOnFrame(t4Matcher, PATTERN_T4, onT4, alarmStreamTime, "T4");
   alarmStreamTime += (float)FFT_SAMPLES / FFT_SAMPLE_RATE;
 
   static unsigned long lastAlarmDebugPrint = 0;
@@ -981,6 +997,7 @@ void setup() {
   pinMode(DISARM_BUTTON_PIN, INPUT_PULLUP);
 
   pixel.begin();
+  neopixelWrite(RGB_BUILTIN, 0, 0, 0); // onboard pixel starts off, matching listening's default false
 
   ledcSetup(BUZZER_LEDC_CH, BUZZER_PWM_HZ, BUZZER_PWM_BITS);
   ledcAttachPin(BUZZER_PIN, BUZZER_LEDC_CH);
@@ -1058,6 +1075,7 @@ void loop() {
   if (!latched) wordPlaying = false; // disarming cuts the speech
 
   updateEspNowAlarmState();
+  updateOnboardPixel();
 
   // Alarm state: the whole ring blinks red. Otherwise, the rest-mode
   // rainbow cycle - just "board is alive and not currently measuring
