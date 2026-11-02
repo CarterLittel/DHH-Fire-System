@@ -6,3 +6,4 @@
 
 # Training audio built by tools/dataset/ (large; regenerate with the scripts)
 data/training/
+__pycache__/
