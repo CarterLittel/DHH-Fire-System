@@ -73,7 +73,7 @@ and URL; CC BY clips must be credited if we publish the model or data.
 ## What the synthetic set models
 
 Patterns follow the temporal codes in the alarm recognition plan, with up to
-±10% timing jitter and a random start point in the cycle (so clips start
+±20% timing jitter (one real alarm ran 15% fast) and a random start point in the cycle (so clips start
 mid-pattern, as the device will hear them):
 
 - **T3 smoke**: 0.5 s on, 0.5 s off ×3, then 1.5 s off. Tones: piezo
@@ -85,7 +85,7 @@ mid-pattern, as the device will hear them):
   (1 to 5 beeps then silence), alarm clock (four short beeps like T4 but
   repeating every ~1 s), low-battery chirp (right pitch, single chirp), steady
   tone or slow sweep (kettle, test tone).
-- **Acoustics**: synthetic room reverb (RT60 0.15 to 0.9 s) on 85% of clips,
+- **Acoustics**: synthetic room reverb (RT60 0.15 to 0.9 s, direct-to-reverb ratio −6 to +12 dB) on 85% of clips,
   a "through a door" low-pass on 30%, background from the ESC-50 clips (or
   coloured noise) at −5 to +25 dB SNR, an 80 Hz low cut for the MEMS mic, and
   random level from −30 to −3 dBFS.

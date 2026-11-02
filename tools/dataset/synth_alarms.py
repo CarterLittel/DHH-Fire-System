@@ -10,7 +10,7 @@ door" filter, and real background noise mixed in at a random SNR.
 Patterns (from the NFPA 72 / NFPA 720 / ANSI S3.41 temporal codes):
   T3 smoke : 0.5 s on, 0.5 s off, x3, then 1.5 s off   (4.0 s cycle)
   T4 CO    : 0.1 s on, 0.1 s off, x4, then 5.0 s off   (5.8 s cycle)
-Timings are jittered by up to +-10%. Tones:
+Timings are jittered by up to +-20%. Tones:
   ~3.1 kHz (2.8-3.6 kHz) piezo, the usual home alarm
   520 Hz square wave, the low-frequency sounder NFPA 72 requires in sleeping
   rooms of many commercial buildings (dorms, hotels); it is easier to hear
@@ -108,13 +108,18 @@ def render(rng, n_total, beeps, tone):
 
 # ---------- patterns ----------
 
+TIMING_JITTER = 0.20  # real alarms run up to ~15% fast (one of our real clips: 0.42/0.42/1.27 s)
+
+
 def pattern_t3(rng, seconds):
-    on, off, gap = jit(rng, 0.5), jit(rng, 0.5), jit(rng, 1.5)
+    j = TIMING_JITTER
+    on, off, gap = jit(rng, 0.5, j), jit(rng, 0.5, j), jit(rng, 1.5, j)
     return repeat_cycle(rng, seconds, [on] * 3, [off, off, gap])
 
 
 def pattern_t4(rng, seconds):
-    on, off, gap = jit(rng, 0.1), jit(rng, 0.1), jit(rng, 5.0)
+    j = TIMING_JITTER
+    on, off, gap = jit(rng, 0.1, j), jit(rng, 0.1, j), jit(rng, 5.0, j)
     return repeat_cycle(rng, seconds, [on] * 4, [off, off, off, gap])
 
 
@@ -161,10 +166,14 @@ def room(rng, y):
     rt60 = rng.uniform(0.15, 0.9)
     n = int(SR * min(rt60, 0.9))
     t = np.arange(n) / SR
-    ir = rng.standard_normal(n) * np.exp(-6.9 * t / rt60)
-    ir[0] = rng.uniform(1, 4)  # direct path
-    ir /= np.max(np.abs(ir))
-    return fft_conv(y, ir)[: len(y)]
+    tail = rng.standard_normal(n) * np.exp(-6.9 * t / rt60)
+    tail[:int(0.003 * SR)] = 0  # first reflections arrive a few ms late
+    # Direct-to-reverberant ratio: +12 dB (alarm in the same room, close) down
+    # to -6 dB (far end of a big room / next room).
+    drr_db = rng.uniform(-6, 12)
+    tail *= 10 ** (-drr_db / 20) / np.sqrt(np.sum(tail ** 2))
+    tail[0] = 1.0
+    return fft_conv(y, tail)[: len(y)]
 
 
 def fft_conv(a, b):
@@ -310,10 +319,16 @@ def main():
     ap.add_argument("--seconds", type=float, default=10.0)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out", default=os.path.join(ROOT, "synthetic"))
+    ap.add_argument("--bg-folds", default="",
+                    help="only use ESC-50 background clips from these folds, e.g. 1,2,3,4 "
+                         "for training and 5 for a test set, so test noise is unseen")
     args = ap.parse_args()
     rng = np.random.default_rng(args.seed)
 
     bg_files = sorted(glob.glob(os.path.join(ROOT, "negatives", "**", "*.wav"), recursive=True))
+    if args.bg_folds:
+        folds = set(args.bg_folds.split(","))
+        bg_files = [f for f in bg_files if os.path.basename(f).split("-")[0] in folds]
     print(f"{len(bg_files)} background clips found")
 
     rows = []
