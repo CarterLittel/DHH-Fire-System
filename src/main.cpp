@@ -228,6 +228,17 @@ void updateEspNowAlarmState() {
 #define NEOPIXEL_COUNT 16
 Adafruit_NeoPixel pixel(NEOPIXEL_COUNT, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800);
 
+// The board's own single onboard NeoPixel (GPIO48). Driven through this same
+// Adafruit_NeoPixel library, not the core's neopixelWrite() helper - mixing
+// that helper with this library made the onboard pixel mirror the ring's
+// pattern, because both ultimately grab RMT channels from the same pool
+// without knowing about each other's allocations; two Adafruit_NeoPixel
+// instances track that correctly between themselves. Standard GRB order
+// here (confirmed from neopixelWrite()'s own source before switching away
+// from it), unlike the ring, which needed NEO_GRB forced after RGB was wrong.
+#define ONBOARD_PIXEL_PIN 48
+Adafruit_NeoPixel onboardPixel(1, ONBOARD_PIXEL_PIN, NEO_GRB + NEO_KHZ800);
+
 #define IDLE_STEP_MS 30               // how often the rest-mode color advances
 // A plain linear hue sweep looks uneven on these LEDs, even with gamma
 // correction: in the RGB hexcone math, red stays maxed while another
@@ -331,18 +342,15 @@ void beginAlarmRing() {
   pixel.show();
 }
 
-// The board's own single onboard NeoPixel (GPIO48, separate from the
-// 16-LED ring on GPIO17) - a plain armed/disarmed indicator, since the ring
+// Plain armed/disarmed indicator on the onboard pixel, since the ring
 // deliberately stays in its rainbow pattern while listening (only changing
-// when the alarm actually triggers). Arduino-ESP32's own neopixelWrite()
-// helper already knows this specific LED's wire order, so no NEO_GRB/
-// NEO_RGB guessing like the ring needed.
+// when the alarm actually triggers).
 bool onboardPixelShown = false; // what's currently displayed - only write on change
 void updateOnboardPixel() {
   if (listening == onboardPixelShown) return;
   onboardPixelShown = listening;
-  if (listening) neopixelWrite(RGB_BUILTIN, 255, 0, 0);
-  else neopixelWrite(RGB_BUILTIN, 0, 0, 0);
+  onboardPixel.setPixelColor(0, listening ? onboardPixel.Color(255, 0, 0) : 0);
+  onboardPixel.show();
 }
 
 bool ledOn = false;
@@ -997,7 +1005,9 @@ void setup() {
   pinMode(DISARM_BUTTON_PIN, INPUT_PULLUP);
 
   pixel.begin();
-  neopixelWrite(RGB_BUILTIN, 0, 0, 0); // onboard pixel starts off, matching listening's default false
+  onboardPixel.begin();
+  onboardPixel.setPixelColor(0, 0); // starts off, matching listening's default false
+  onboardPixel.show();
 
   ledcSetup(BUZZER_LEDC_CH, BUZZER_PWM_HZ, BUZZER_PWM_BITS);
   ledcAttachPin(BUZZER_PIN, BUZZER_LEDC_CH);
