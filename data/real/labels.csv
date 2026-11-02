@@ -1,0 +1,7 @@
+path,expected,freesound_id,author,license,url,peak_hz,measured_timing_s,notes
+345497__wjoojoo__smoke_alarm.wav,smoke_t3,345497,wjoojoo,unverified,https://freesound.org/s/345497/,3093,"0.42 on / 0.42 off / 1.27 gap","Runs ~15% fast vs nominal T3; 13 s"
+369848__splicesound__smoke-detector-alarm-close-perspective.wav,smoke_t3,369848,SpliceSound,unverified,https://freesound.org/s/369848/,3343,"0.55 / 0.45 / 1.46","Close mic; starts mid-group; 16 s"
+530094__garuda1982__smoke-detector-fire-alarm-sound-effect.wav,smoke_t3,530094,garuda1982,unverified,https://freesound.org/s/530094/,3375,"0.50 / 0.46 / 1.42","20 s"
+557484__liftpizzas__loud-smoke-alarm-unplug.wav,incomplete,557484,liftpizzas,unverified,https://freesound.org/s/557484/,3500,"0.58 / 0.47 (one group only)","Only one T3 group, then the alarm is unplugged and handled; too short to confirm (needs 2 groups), so the detector should NOT alert. Good source of handling-noise negatives."
+608739__ladako__alrmelec_smoke-detector-test-noise-in-small-room_ladako_room-reflections.wav,smoke_t3,608739,ladako,CC0 1.0,https://freesound.org/s/608739/,3375,"0.53 / 0.46 / 1.46","Test button, small room, mic facing away (mostly reflections); author lists 3374 Hz fundamental"
+680073__jess90__smoke-alarm.wav,smoke_t3,680073,jess90,CC0 1.0,https://freesound.org/s/680073/,3312,"0.53 / 0.48 / 1.49","Real nuisance alarm at 4 AM; 22 kHz source; 32 s"
