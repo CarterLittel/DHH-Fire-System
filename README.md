@@ -151,6 +151,7 @@ now requires in sleeping areas.
 | `src/words.h` | Generated PCM sample for the buzzer's spoken "fire" |
 | `tools/make_words.py` | Generates `words.h` (macOS `say` + `afconvert`) |
 | `NOTES.md` | Hardware, wiring, detector tuning and open items |
+| `satellites/` | Remote units (shower light, alarm clock bed shaker, motor and light units): firmware and docs. See [satellites/README.md](satellites/README.md) |
 | `platformio.ini` | PlatformIO build config |
 
 ## Building
