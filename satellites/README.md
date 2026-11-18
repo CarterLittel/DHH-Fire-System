@@ -5,11 +5,15 @@ over ESP-NOW and alerts with vibration or light. Each has a button that silences
 it and turns the alarm off across the system. All units build from this one
 PlatformIO project; each environment compiles only its own `src/` folder.
 
+The phone notifier is the exception: it's wired to the main unit instead of using
+ESP-NOW, and it has no off button.
+
 ## Units
 
 | Unit | Board | Env | Alerts with | Guide |
 | --- | --- | --- | --- | --- |
-| Shower unit | QT Py ESP32-S3 + LiPo BFF | `shower` | 3 COB LEDs | [docs/shower-unit.md](docs/shower-unit.md) |
+| Shower unit | QT Py ESP32-S3 + LiPo BFF | `shower` | 3 COB LEDs at 75% | [docs/shower-unit.md](docs/shower-unit.md) |
+| Phone notifier | QT Py ESP32-S3, wired to the main unit | `notifier` | Push notifications to phone and watch (Pushover / ntfy) over a hotspot | [docs/notifier.md](docs/notifier.md) |
 | Alarm clock / bed shaker | QT Py ESP32 Pico | `qtpy_clock` | DC motor, OLED clock | [docs/qtpy-clock.md](docs/qtpy-clock.md) |
 | Motor unit | Feather ESP32 V2 | `motor` | DC motor + solenoid via DRV8871s, speed pots | [docs/pinout.md](docs/pinout.md#motor-unit) |
 | Light unit | Feather ESP32 V2 | `light` | 3 NeoPixels | [docs/pinout.md](docs/pinout.md#light-unit) |
@@ -49,6 +53,7 @@ pio device monitor -e <env>     # 115200 baud
 | `docs/pinout.md` | Wiring for every unit; kept in sync with the pin constants |
 | `docs/shower-unit.md` | Shower unit guide |
 | `docs/qtpy-clock.md` | QT Py alarm clock guide |
+| `docs/notifier.md` | Phone notifier guide |
 | `docs/esp-now-protocol.md` | Copy of the main unit's protocol (canonical copy: `../docs/esp-now-protocol.md`) |
 
 ## ESP-NOW in brief

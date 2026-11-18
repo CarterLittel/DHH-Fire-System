@@ -14,6 +14,8 @@ Wiring for the alarm satellites on an Adafruit ESP32 Feather V2, plus bench test
   alarm clock ported to an Adafruit QT Py ESP32 Pico, motor only (no solenoid).
 - **Shower unit** (`src/shower/main.cpp`, env `shower`): a QT Py ESP32-S3 with a
   LiPo BFF, three single-color COB LEDs and an off button.
+- **Phone notifier** (`src/notifier/main.cpp`, env `notifier`): a QT Py ESP32-S3
+  wired to the main unit, sending phone push notifications over a hotspot.
 - **Solenoid bench test** (`src/solenoid_test/main.cpp`, env `solenoid_test`): an
   ESP32-S3 dev board firing a 12 V solenoid through a DRV8871 and a boost converter.
 
@@ -205,15 +207,15 @@ behavior as the light unit, with three single-color COB LEDs instead of NeoPixel
 
 | QT Py pin | GPIO | Direction | Connects to | Notes |
 | --- | --- | --- | --- | --- |
-| A0 | 18 | Output | COB 1 transistor **base**, through 1 kΩ | PWM at 5 kHz, 8-bit, active LOW. Flashes at 250 ms during an alarm. |
+| A0 | 18 | Output | COB 1 transistor **base**, through 1 kΩ | PWM at 5 kHz, 8-bit, active LOW. Off when idle; flashes at 75% duty, 250 ms on/off, during an alarm. |
 | A1 | 17 | Output | COB 2 transistor **base**, through 1 kΩ | Same. |
 | A2 | 9 | Output | COB 3 transistor **base**, through 1 kΩ | Same. |
-| TX | 5 | Analog in | Brightness pot wiper (ends to 3V and GND) | Sets the alarm brightness. Must be ADC1 (A2, A3, SDA, SCL or TX on the S3) to read with WiFi on. |
 | A3 | 8 | Input (pull-up) | Off button, other side to GND | Silences this unit and broadcasts ESP-NOW "cleared". |
-| 3V | - | Power | All three transistor emitters, base pull-ups, pot top | COBs run at their rated 3.3 V, same brightness on USB or battery. ~45 mA each. |
-| GND | - | Ground | All three COB −, button, pot bottom | |
+| 3V | - | Power | All three transistor emitters, base pull-ups | COBs run at their rated 3.3 V, same brightness on USB or battery. ~45 mA each. |
+| GND | - | Ground | All three COB −, button | |
 
-SDA (GPIO 7) and SCL (GPIO 6) are free ADC1 pins, for battery-level monitoring later. The STEMMA QT port isn't used.
+Free pins: TX (GPIO 5), SDA (GPIO 7) and SCL (GPIO 6), all ADC1, so any can do
+battery-level monitoring later. The STEMMA QT port isn't used.
 
 ### Each COB channel (×3)
 
@@ -235,6 +237,25 @@ the LED's − side instead, set `COB_ACTIVE_LOW = false`.
 | --- | --- | --- |
 | NeoPixel data | 39 | Dim green = idle, flashing red = alarm, yellow = silenced. |
 | NeoPixel power enable | 38 | Driven HIGH at startup. |
+
+# Phone notifier
+
+Adafruit QT Py ESP32-S3 (no PSRAM), wired to the DHH main unit. Guide:
+[notifier.md](notifier.md).
+
+| QT Py pin | GPIO | Direction | Connects to | Notes |
+| --- | --- | --- | --- | --- |
+| A0 | 18 | Input (pull-down) | Main unit **GPIO 4** (`NOTIFY_PIN`) | HIGH while the alarm is active. Unplugged = no alarm. |
+| GND | - | Ground | Main unit GND | Required for the signal. |
+| 5V | - | Power (optional) | Main unit 5V | Or power the QT Py from its own USB, not both at once. |
+
+### On-board (no wiring)
+
+| Function | GPIO | Notes |
+| --- | --- | --- |
+| NeoPixel data | 39 | Blue = connecting, dim green = ready, flashing red = alarm, yellow = send failed. |
+| NeoPixel power enable | 38 | Driven HIGH at startup. |
+| BOOT button | 0 | Sends a test notification. |
 
 # Solenoid bench test
 

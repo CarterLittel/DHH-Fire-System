@@ -12,8 +12,8 @@ turns the alarm off across the system.
 
 | State | COB LEDs | Onboard NeoPixel |
 | --- | --- | --- |
-| Idle, listening | Off (or a dim glow, see `IDLE_BRIGHTNESS`) | Dim green |
-| Alarm active | Flash 250 ms on / 250 ms off at the pot's brightness | Flashing red |
+| Idle, listening | Off | Dim green |
+| Alarm active | Flash 250 ms on / 250 ms off at 75% brightness | Flashing red |
 | Silenced by the button | Off | Yellow |
 
 **The button:**
@@ -23,9 +23,6 @@ turns the alarm off across the system.
   its own and re-sends "cleared" every second.
 - **When the alarm ends:** a "cleared" message arrives, or 3 s pass with no
   messages, and the unit goes back to idle.
-
-**Tuning mode:** with `TUNING_MODE` on, as shipped, the LEDs also show the pot's
-brightness steadily while idle. See [Brightness tuning](#brightness-tuning).
 
 ## Wiring
 
@@ -37,12 +34,12 @@ brightness steadily while idle. See [Brightness tuning](#brightness-tuning).
 | A1 | 17 | COB 2 transistor base, through 1 kΩ | Same |
 | A2 | 9 | COB 3 transistor base, through 1 kΩ | Same |
 | A3 | 8 | Off button, other side to GND | Internal pull-up, active LOW |
-| TX | 5 | Pot wiper; pot ends to 3V and GND | Must be an ADC1 pin, see below |
-| 3V | – | Transistor emitters, 10 kΩ base pull-ups, pot top | |
-| GND | – | COB −, button, pot bottom | |
+| 3V | – | Transistor emitters, 10 kΩ base pull-ups | |
+| GND | – | COB −, button | |
 
-Free pins: SDA (GPIO 7) and SCL (GPIO 6). Both are ADC1 pins, so use one of
-them for battery-level monitoring later. The STEMMA QT port isn't used.
+Free pins: TX (GPIO 5), SDA (GPIO 7) and SCL (GPIO 6). All three are ADC1 pins,
+which can still take analog readings with WiFi on, so use one of them for
+battery-level monitoring later. The STEMMA QT port isn't used.
 
 ### Each COB channel (×3)
 
@@ -93,25 +90,12 @@ BC212 collector ── COB + ── [COB, built-in 6.8 Ω] ── COB − ──
   5V supply with an extra series resistor each. The PNP circuit above wouldn't
   work then, so it would need redesigning.
 
-## Brightness tuning
+## Brightness
 
-The pot sets the alarm brightness, and the code prints it.
-
-1. Open the serial monitor with `pio device monitor -e shower`. Five times a
-   second it prints:
-   ```
-   pot= 717  brightness= 45/255 ( 17%)
-   ```
-2. Turn the pot until the LEDs look right for a shower, and note the
-   brightness number.
-3. Choose one of these:
-   - **Keep the pot** as a brightness knob: set `TUNING_MODE = false`. The LEDs
-     then stay off when idle and flash at the pot's level.
-   - **Remove the pot:** set `ALARM_BRIGHTNESS` to your number, `USE_POT = false`
-     and `TUNING_MODE = false`.
-
-The alarm never goes below brightness 1, so the knob can't turn it fully off.
-100% is the brightest the hardware allows; the pot can only dim the LEDs.
+The COBs flash at a fixed **75% PWM duty** (191 of 255) during an alarm and are
+off otherwise. The level was picked by eye on the bench with a test pot that
+has since been removed. To change it, set
+`ALARM_BRIGHTNESS_PERCENT`. 100% is the brightest the hardware allows.
 
 ## Settings
 
@@ -122,10 +106,8 @@ All are at the top of [`src/shower/main.cpp`](../src/shower/main.cpp).
 | `COB_PINS` | A0, A1, A2 | One pin per COB |
 | `COB_ACTIVE_LOW` | `true` | `true` for PNP high-side switches, `false` for NPN or MOSFET low-side |
 | `FLASH_PERIOD_MS` | 250 | On and off time during an alarm |
-| `USE_POT` | `true` | Brightness from the pot, or from `ALARM_BRIGHTNESS` if `false` |
-| `TUNING_MODE` | `true` | Show the pot's brightness while idle and print it |
-| `ALARM_BRIGHTNESS` | 255 | Fixed brightness when `USE_POT` is `false` |
-| `IDLE_BRIGHTNESS` | 0 | Glow between alarms; 0 saves battery |
+| `ALARM_BRIGHTNESS_PERCENT` | 75 | COB brightness while flashing |
+| `IDLE_BRIGHTNESS` | 0 | COB brightness between alarms; 0 = off, so they only light during an alarm |
 | `PWM_FREQ_HZ` | 5000 | Fast enough not to flicker on camera |
 
 ## Power and battery life
@@ -133,8 +115,9 @@ All are at the top of [`src/shower/main.cpp`](../src/shower/main.cpp).
 - **Power:** the LiPo BFF charges the battery from USB and powers the QT Py from
   either.
 - **Battery life:** ESP-NOW has to keep the WiFi radio listening all the time to
-  catch the main unit, which draws about 100 mA continuously. A 1000 mAh LiPo
-  lasts roughly 8–10 hours. Plan to keep the unit on USB, or charge it daily.
+  catch the main unit, which draws about 100 mA continuously. The COBs are
+  off between alarms, so a 1000 mAh LiPo lasts about 8–10 hours. Setting
+  `IDLE_BRIGHTNESS` above 0 for a steady glow roughly halves that. Plan to keep the unit on USB, or charge it daily.
 
 ## Uploading
 
@@ -154,8 +137,7 @@ pio device monitor -e shower
 | Problem | Check |
 | --- | --- |
 | Board not listed for upload | It's an S3: use env `shower`, not a QT Py ESP32 Pico env. Try BOOT + RESET |
-| Serial monitor shows nothing | Monitor connected to the wrong port; use `pio device monitor -e shower` |
-| `pot=0` and it doesn't change | Pot wiper must be on TX. A0–A3 can't read analog while WiFi is on (they're ADC2) |
+| Serial monitor shows nothing | Monitor connected to the wrong port; use `pio device monitor -e shower`. Startup prints "shower unit ready, alarm brightness 75%" |
 | LED always on, or lit during boot | Missing 10 kΩ base pull-up, or `COB_ACTIVE_LOW` doesn't match the transistor type |
 | LED very dim at 100% | Check the BC212 pin order; a swapped emitter and collector conducts weakly |
 | Alarm from the main unit never shows | Must be in range of the main unit; both use WiFi channel 1 |
