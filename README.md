@@ -6,9 +6,11 @@ of hearing. It is aimed at people who rely on hearing aids or cochlear implants
 to hear at all, and who take those devices off to sleep or shower, which is
 exactly when an alarm is most likely to be missed.
 
-> Status: early prototype. The firmware in `src/` is a clap-triggered test rig
-> used to develop the sound-detection pipeline. See [NOTES.md](NOTES.md) for the
-> current hardware, wiring and tuning notes.
+> Status: early prototype. The main-unit firmware in `src/` runs a smoke/CO
+> alarm-pattern detector on an I2S mic and signals satellite units over ESP-NOW.
+> It builds and runs, but hasn't yet been checked against a real alarm on the
+> device. See [NOTES.md](NOTES.md) for the current hardware, wiring and tuning
+> notes.
 
 ## The problem
 
@@ -65,8 +67,10 @@ Specifications (measurable targets) are still to be written.
 - **Main unit:** plugs into an outlet, listens with a microphone, runs an FFT
   detector, and flashes its light. Target chip is an ESP32-S3 (dev board:
   ESP32-S3 DevKitC-1 N16R8, 16 MB flash, 8 MB PSRAM).
-- **Bed shaker and satellite units:** linked to the main unit over an ESP-NOW
-  mesh, so one alarm reaches the bedroom, the bathroom, and so on. Our own bed
+- **Bed shaker and satellite units:** linked to the main unit over ESP-NOW, so
+  one alarm reaches the bedroom, the bathroom, and so on. Today this is a direct
+  two-way broadcast (either side's button turns the other on or off), not a
+  multi-hop mesh; see [docs/esp-now-protocol.md](docs/esp-now-protocol.md). Our own bed
   shaker is a separate add-on product; the system should also work with bed
   shakers already on the market.
 - **Backup battery:** a small battery in the main unit keeps it alerting briefly
@@ -74,7 +78,9 @@ Specifications (measurable targets) are still to be written.
 - **One chip does it all:** detection, the ESP-NOW mesh, Bluetooth, and joining
   the user's home Wi-Fi run together on a single ESP32-S3. The device never runs
   its own Wi-Fi hotspot, so a phone never has to leave its home network. ESP-NOW
-  follows the router's channel.
+  must follow the router's channel for this to work; the prototype currently
+  uses a fixed channel 1, which will need to change once the main unit joins
+  home Wi-Fi.
 - **Companion app (secondary to the hardware):** phone alerts, and bridging to
   wearables like Apple Watch and to third-party bed shakers.
 - **Distinct light patterns** for emergencies (fire/CO) versus non-emergencies.
@@ -94,11 +100,19 @@ Specifications (measurable targets) are still to be written.
 
 ## Detection
 
-Alarm sounds are recognized with a hand-tuned FFT heuristic on the ESP32-S3
-(energy, spectral flatness, onset), not a trained model. Doorbells are being
-used as the proof of concept for detection and noise rejection. Doorbell
-alerts are planned as a secondary feature later. There is no smart-doorbell
-(e.g. Ring) integration.
+Smoke and CO alarms beep in fixed, standardized patterns, and that timing is
+what the detector looks for: T3 (three 0.5 s beeps, smoke) and T4 (four 0.1 s
+beeps, CO). Each 16 ms frame goes through an FFT, a tiny neural net (about 2.8k
+weights) decides whether a beep is on, and a state machine confirms the pattern
+after two matching groups. The approach is in
+[docs/alarm-recognition.md](docs/alarm-recognition.md); the Python reference
+and current results are in [tools/detector/](tools/detector/README.md).
+
+So far it catches all 6 real smoke-alarm recordings with no false alarms on
+16 minutes of household noise. CO (T4) is the weak spot, especially in echoey
+rooms, and there is no real CO recording to test with yet. Doorbell alerts are
+planned as a secondary feature later. There is no smart-doorbell (e.g. Ring)
+integration.
 
 The detector will recognize both common smoke-alarm sounds: the
 traditional ~3.1 kHz T3 chirp and the 520 Hz low-frequency sounder that NFPA 72
@@ -132,11 +146,11 @@ now requires in sleeping areas.
 
 ## Roadmap
 
-1. Sound detection (in progress: clap/doorbell FFT prototype)
+1. Sound detection (in progress: T3/T4 detector ported to firmware, needs on-device testing and a real CO recording)
 2. Patent check
 3. Microphone and main-unit parts
 4. Bed shaker
-5. Mesh link between units
+5. Link between units (basic two-way ESP-NOW broadcast working)
 6. Alert light patterns
 7. Enclosure
 8. Companion app MVP
@@ -147,9 +161,13 @@ now requires in sleeping areas.
 
 | Path | What it is |
 | --- | --- |
-| `src/main.cpp` | Prototype firmware: FFT sound detector, LEDs, buzzer |
+| `src/main.cpp` | Main-unit firmware: I2S mic, T3/T4 alarm detector, NeoPixel ring, buzzer, ESP-NOW link |
 | `src/words.h` | Generated PCM sample for the buzzer's spoken "fire" |
+| `tools/detector/` | Python reference detector, evaluation scripts and the trained beep model |
+| `tools/dataset/` | Scripts that fetch and synthesize training audio |
+| `tools/receive_clip.py` | Saves labeled clips recorded on the device over serial |
 | `tools/make_words.py` | Generates `words.h` (macOS `say` + `afconvert`) |
+| `docs/` | Alarm-recognition plan, ESP-NOW protocol, training audio, retired preamp notes |
 | `NOTES.md` | Hardware, wiring, detector tuning and open items |
 | `platformio.ini` | PlatformIO build config |
 

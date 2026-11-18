@@ -11,9 +11,8 @@ https://claude.ai/code/artifact/2f8ae303-325a-4aa8-af59-80cae7dc3c63), for the
 > [docs/esp-now-protocol.md](docs/esp-now-protocol.md). The real target -
 > recognizing actual smoke/CO alarm patterns, not just claps - is in
 > [tools/detector/](../tools/detector/) and ported to firmware in Alarm
-> detector, below. `docs/alarm-recognition.md`, which `tools/detector/`
-> refers to as the design doc for that pipeline, doesn't actually exist in
-> the repo yet - worth tracking down or recreating.
+> detector, below. The design doc for that pipeline is
+> [docs/alarm-recognition.md](docs/alarm-recognition.md).
 
 ## Overview
 
@@ -124,7 +123,6 @@ Collects labeled audio clips over serial, to tune or train the detector offline 
 **Code-adjacent, still pending:**
 - Record real `energy` / `flatness` / `onsetRatio` values (quiet, talking, clapping) from the serial monitor and set the clap detector's three thresholds in `src/main.cpp` accordingly.
 - Validate the alarm detector against real hardware: play the `data/real/` recordings at the mic, compare the firmware's serial output against `python3 tools/detector/detector.py` on the same clips.
-- Track down or recreate `docs/alarm-recognition.md` - referenced by `tools/detector/` as the design doc, but missing from the repo.
 - Record a real CO (T4) alarm through the mic - `tools/detector/README.md` notes there isn't one yet, so T4 numbers are synthetic-only.
 
 **Non-code, to work through:**
