@@ -5,8 +5,9 @@ bed shaker) tell each other to turn on or off. It's symmetric: **either
 side's on/off button should bring the other back in sync** - the main unit
 both broadcasts its own state changes and listens for the same message
 from satellites, updating its own state to match whatever it receives.
-This doc is the contract for anyone writing a satellite (the Feather's
-firmware, written separately) - keep it in sync with `src/main.cpp` if
+This doc is the contract for anyone writing a satellite (reference
+firmware for the QT Py ESP32-S3 and the Feather V2 is in
+[satellite/](../satellite/)) - keep it in sync with `src/main.cpp` if
 either side changes.
 
 **This is a direct broadcast, not a multi-hop mesh.** A satellite only

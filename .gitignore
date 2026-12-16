@@ -3,3 +3,8 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# Training audio built by tools/dataset/ (large; regenerate with the scripts)
+data/training/
+__pycache__/
+data/real/*.wav

@@ -1,5 +1,12 @@
 # Mic preamp and clap capture
 
+> **Retired.** The TL072 preamp circuit below has been replaced entirely by
+> an I2S MEMS mic (Adafruit SPH0645) - no preamp, no ADC pin, no gain to
+> adjust. See [NOTES.md](../NOTES.md)'s "Microphone (I2S)" section for the
+> current mic. Kept here for history; the clap capture rig's design
+> rationale (rolling pre-trigger buffer, why negatives matter) is still
+> accurate - only the analog front-end parts of this doc are obsolete.
+
 Hardware and test-plan notes for the mic front end and the clap data
 collection rig. These notes replace the HW-485 breakout's AOUT feed that
 [NOTES.md](../NOTES.md) describes. The mic now goes through a TL072 preamp.
